@@ -157,8 +157,8 @@ def test_rope_pair_cpu():
 
     grad_q = torch.randn_like(ref_q)
     grad_k = torch.randn_like(ref_k)
-    (ref_q * grad_q + ref_k * grad_k).sum().backward()
-    (out_q * grad_q + out_k * grad_k).sum().backward()
+    ((ref_q * grad_q).sum() + (ref_k * grad_k).sum()).backward()
+    ((out_q * grad_q).sum() + (out_k * grad_k).sum()).backward()
     torch.testing.assert_close(q_test.grad, q_ref.grad)
     torch.testing.assert_close(k_test.grad, k_ref.grad)
 
@@ -193,8 +193,8 @@ def test_rope_pair_gpu(dtype):
     grad_q = torch.randn_like(ref_q)
     grad_k = torch.randn_like(ref_k)
 
-    (ref_q * grad_q + ref_k * grad_k).sum().backward()
-    (out_q * grad_q + out_k * grad_k).sum().backward()
+    ((ref_q * grad_q).sum() + (ref_k * grad_k).sum()).backward()
+    ((out_q * grad_q).sum() + (out_k * grad_k).sum()).backward()
 
     torch.testing.assert_close(q_test.grad.float(), q_ref.grad.float(), rtol=tol, atol=tol)
     torch.testing.assert_close(k_test.grad.float(), k_ref.grad.float(), rtol=tol, atol=tol)
