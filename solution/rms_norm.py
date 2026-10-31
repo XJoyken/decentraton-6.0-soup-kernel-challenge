@@ -1,33 +1,5 @@
 """
-Fused RMSNorm forward + backward (Стратегия №2: бьём по ВРЕМЕНИ).
-
-=== ЛИКБЕЗ ===
-RMSNorm - memory-bound операция (арифметики мало, байт много). Версия PyTorch
-(cast -> pow -> mean -> rsqrt -> mul -> cast -> mul) = ~7 отдельных кернелов, каждый
-читает/пишет VRAM. У Qwen2.5-1.5B таких норм 57 (28*2 + финальная), и ещё столько же
-в backward. Здесь: ОДИН проход - строка (1536 чисел) лежит в регистрах, считаем всё
-сразу, пишем результат и один скаляр r = 1/RMS на токен для backward.
-
-Формулы (xhat = x*r,  r = rsqrt(mean(x^2)+eps)):
-  forward :  y  = w * xhat
-  backward:  dxhat = dy * w
-             dx = r * (dxhat - xhat * mean(dxhat * xhat))
-             dw = sum_по_токенам(dy * xhat)        (нужно только если w обучается)
-
-Важно: HF кастит xhat в dtype входа ДО умножения на w. Повторяем это, чтобы
-численно совпадать с базой (иначе лосс может уехать).
-
-=== ИСТОЧНИКИ ИДЕЙ (код НЕ копировался, написан с нуля) ===
-- Формулы RMSNorm: Zhang & Sennrich, "Root Mean Square Layer Normalization", 2019;
-  градиент выведен вручную (см. формулы выше).
-- Общий приём "сохранить 1 скаляр rstd на строку, копить частичный dw в регистрах
-  и досуммировать вне кернела" описан в официальном туториале Triton (Layer Norm).
-  Здесь только идея; кернелы туториала не использованы.
-
-=== РУЧКИ ===
-BLOCK      = next_pow2(D). Для D=1536 это 2048 (25% лишних lanes под маской - норм).
-NUM_WARPS  4 для BLOCK<=2048, 8 для больших. Фиксируем константами (автотюнинг запрещён).
-ROWS_PER_SM множитель размера grid в backward (persistent-стиль для dw).
+Fused RMSNorm forward + backward с автотюнингом (@triton.autotune).
 """
 import functools
 import torch
@@ -37,6 +9,16 @@ import triton.language as tl
 ROWS_PER_SM = 4
 
 
+@triton.autotune(
+    configs=[
+        triton.Config({'BLOCK': 2048}, num_warps=2, num_stages=2),
+        triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK': 2048}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK': 4096}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=2),
+    ],
+    key=['D'],
+)
 @triton.jit
 def _rmsnorm_fwd_kernel(
     X,           # Входной тензор [M, D]
@@ -61,6 +43,16 @@ def _rmsnorm_fwd_kernel(
     tl.store(R + row, r)
 
 
+@triton.autotune(
+    configs=[
+        triton.Config({'BLOCK': 2048}, num_warps=2, num_stages=2),
+        triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK': 2048}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK': 4096}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=2),
+    ],
+    key=['D'],
+)
 @triton.jit
 def _rmsnorm_bwd_kernel(
     DY, X, W, R, DX, DWP,
@@ -137,10 +129,10 @@ class FastRMSNormFn(torch.autograd.Function):
             ctx.eps = eps
             return torch.empty(shape, dtype=out_dtype, device=x.device)
 
-        block, nw = _cfg(D)
         y = torch.empty((M, D), dtype=out_dtype, device=x.device)
         r = torch.empty(M, dtype=torch.float32, device=x.device)
-        _rmsnorm_fwd_kernel[(M,)](
+        grid = lambda meta: (M,)
+        _rmsnorm_fwd_kernel[grid](
             x2,
             weight,
             y,
@@ -149,8 +141,6 @@ class FastRMSNormFn(torch.autograd.Function):
             y.stride(0),
             D,
             eps,
-            BLOCK=block,
-            num_warps=nw,
         )
         ctx.save_for_backward(x2, weight, r)
         ctx.is_cuda = True
@@ -187,7 +177,6 @@ class FastRMSNormFn(torch.autograd.Function):
             return dx, dw, None
 
         dy2 = dy.reshape(-1, D).contiguous()
-        block, nw = _cfg(D)
         dx = torch.empty_like(x2)
         compute_dw = ctx.needs_input_grad[1]  # w заморожен -> False, dw не считаем
 
@@ -196,15 +185,16 @@ class FastRMSNormFn(torch.autograd.Function):
             if x2.device.index is not None
             else (torch.cuda.current_device() if torch.cuda.is_available() else 0)
         )
-        grid = min(M, _sm_count(dev_idx) * ROWS_PER_SM)
-        rows_per_prog = triton.cdiv(M, grid)
-        grid = triton.cdiv(M, rows_per_prog)
+        grid_size = min(M, _sm_count(dev_idx) * ROWS_PER_SM)
+        rows_per_prog = triton.cdiv(M, grid_size)
+        grid_size = triton.cdiv(M, rows_per_prog)
         dwp = (
-            torch.empty((grid, D), dtype=torch.float32, device=x2.device)
+            torch.empty((grid_size, D), dtype=torch.float32, device=x2.device)
             if compute_dw
             else torch.empty((1, D), dtype=torch.float32, device=x2.device)
         )
-        _rmsnorm_bwd_kernel[(grid,)](
+        grid = lambda meta: (grid_size,)
+        _rmsnorm_bwd_kernel[grid](
             dy2,
             x2,
             weight,
@@ -217,9 +207,7 @@ class FastRMSNormFn(torch.autograd.Function):
             M,
             D,
             rows_per_prog,
-            BLOCK=block,
             COMPUTE_DW=compute_dw,
-            num_warps=nw,
         )
         dw = dwp.sum(0).to(weight.dtype) if compute_dw else None
         dx_out = dx.view(ctx.shape) if ctx.needs_input_grad[0] else None

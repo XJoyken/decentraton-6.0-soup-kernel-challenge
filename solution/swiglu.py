@@ -9,17 +9,18 @@ import torch
 import triton
 import triton.language as tl
 
-#BLOCK = 1024
+# Оптимальные параметры, найденные через автотюнинг на Kaggle T4:
+# FWD: BLOCK: 512, num_warps: 2, num_stages: 2
+# BWD: BLOCK: 4096, num_warps: 8, num_stages: 3
+BLOCK_FWD = 512
+NUM_WARPS_FWD = 2
+NUM_STAGES_FWD = 2
 
-@triton.autotune(
-    configs=[
-        triton.Config({'BLOCK': 512}, num_warps=2, num_stages=2),
-        triton.Config({'BLOCK': 1024}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=3),
-        triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=3),
-    ],
-    key=['n_elements'],
-)
+BLOCK_BWD = 4096
+NUM_WARPS_BWD = 8
+NUM_STAGES_BWD = 3
+
+
 @triton.jit
 def example_swiglu_fwd_kernel(gate_ptr, up_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -30,15 +31,6 @@ def example_swiglu_fwd_kernel(gate_ptr, up_ptr, out_ptr, n_elements, BLOCK: tl.c
     tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({'BLOCK': 512}, num_warps=2, num_stages=2),
-        triton.Config({'BLOCK': 1024}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=3),
-        triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=3),
-    ],
-    key=['n_elements'],
-)
 @triton.jit
 def example_swiglu_bwd_kernel(grad_ptr, gate_ptr, up_ptr, dgate_ptr, dup_ptr, n_elements,
                               BLOCK: tl.constexpr):
@@ -63,8 +55,13 @@ class SwiGLU(torch.autograd.Function):
         up = up.to(gate.dtype).contiguous()
         out = torch.empty_like(gate)
         n = gate.numel()
-        grid = lambda meta: (triton.cdiv(n, meta['BLOCK']),)
-        example_swiglu_fwd_kernel[grid](gate, up, out, n)
+        grid = (triton.cdiv(n, BLOCK_FWD),)
+        example_swiglu_fwd_kernel[grid](
+            gate, up, out, n,
+            BLOCK=BLOCK_FWD,
+            num_warps=NUM_WARPS_FWD,
+            num_stages=NUM_STAGES_FWD,
+        )
         ctx.save_for_backward(gate, up)
         return out
 
@@ -74,8 +71,13 @@ class SwiGLU(torch.autograd.Function):
         grad = grad.to(gate.dtype).contiguous()
         dgate, dup = torch.empty_like(gate), torch.empty_like(up)
         n = gate.numel()
-        grid = lambda meta: (triton.cdiv(n, meta['BLOCK']),)
-        example_swiglu_bwd_kernel[grid](grad, gate, up, dgate, dup, n)
+        grid = (triton.cdiv(n, BLOCK_BWD),)
+        example_swiglu_bwd_kernel[grid](
+            grad, gate, up, dgate, dup, n,
+            BLOCK=BLOCK_BWD,
+            num_warps=NUM_WARPS_BWD,
+            num_stages=NUM_STAGES_BWD,
+        )
         return dgate, dup
 
 
