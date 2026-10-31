@@ -1,67 +1,214 @@
 """
-Fused Linear + Cross-Entropy  (Стратегия №1: бьём по ПАМЯТИ).
-
-=== ЛИКБЕЗ: в чём проблема базы ===
-lm_head (Linear 1536 -> 152064) выдаёт логиты [M, V]. При M ~ 2048 токенов и fp32
-это 1.25 ГБ, плюс softmax-копия, плюс градиент того же размера. Это главный
-пожиратель пика памяти (14 ГБ против 2.3 ГБ у Unsloth).
-
-=== ЛИКБЕЗ: что делаем ===
-Никогда не держим логиты ВСЕХ токенов сразу. Идём чанками по CHUNK строк:
-  1) logits_chunk = h_chunk @ W^T             (cuBLAS, быстро, [CHUNK, V])
-  2) Triton-кернел: online-softmax по строке -> loss строки И ТУТ ЖЕ, на месте,
-     превращает логиты в градиент (softmax - onehot)
-  3) grad_h_chunk = grad_logits_chunk @ W      (cuBLAS)
-  4) чанк выбрасывается, берём следующий
-Градиент по h считается уже в forward (трюк Liger-Kernel), поэтому в backward
-ничего пересчитывать не надо: только умножить на grad_out.
-
-=== Почему не нужен grad по W ===
-lm_head (он же embed_tokens, tied) заморожен: LoRA стоит только на q_proj/v_proj.
-Поэтому градиент по весам словаря НЕ считаем (экономим один огромный GEMM).
-Если вдруг W.requires_grad -> patch.py откатится на оригинальный путь.
-
-=== ИСТОЧНИКИ ИДЕЙ (код НЕ копировался, написан с нуля) ===
-- Online softmax: Milakov & Gimelshein, "Online normalizer calculation for softmax", 2018.
-- Идея "чанковать lm_head + CE и не материализовать логиты", а градиент по hidden
-  считать уже в forward: опубликована в Liger-Kernel (FusedLinearCrossEntropy). Здесь
-  взята только идея; библиотека не импортируется и не используется.
-
-=== v2: ЧТО ЕЩЁ СЧИТАЕТ КЕРНЕЛ ===
-ТЗ требует, чтобы энтропия, точность (TRL) и loss по строкам (rewind.jsonl) совпали с базой
-в пределах 3%. База берёт их из полных логитов, которых у нас нет, поэтому кернел считает
-по каждой строке ещё и энтропию H = lse - sum(p*x) и top-1 попадание (argmax == метка).
-Какие строки подавать и как сдвигать метки - решает вызывающий код (glue), см. patch.py.
-
-=== РУЧКИ (что крутить) ===
-CHUNK      строк на чанк. Меньше -> ниже пик памяти, но больше запусков GEMM.
-BLOCK      ширина тайла по словарю внутри кернела (степень двойки).
-NUM_WARPS  варпов на строку. 8 = хороший старт для V=152k.
-GRAD_SCALE защита от underflow в fp16 (см. ниже).
-COMPUTE_DTYPE  fp16: на T4 нет bf16, а fp32-GEMM без тензорных ядер в ~8 раз медленнее.
+Fused Cross-Entropy forward & backward in Triton.
+Includes both standalone fused_cross_entropy (on full logits) and memory-fused linear_ce.
 """
 import torch
 import triton
 import triton.language as tl
 
+# =====================================================================
+# 1. FORWARD KERNEL (Stream over Vocabulary columns in SRAM)
+# =====================================================================
+@triton.autotune(
+    configs=[
+        triton.Config({'BLOCK_SIZE': 1024}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 2048}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 2048}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 4096}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 4096}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 8192}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 8192}, num_warps=16, num_stages=2),
+    ],
+    key=['V'],
+)
+@triton.jit
+def _cross_entropy_fwd_kernel(
+    logits_ptr,      # [N, V] — логиты
+    targets_ptr,     # [N] — целевые индексы токенов
+    loss_ptr,        # [N] — выходной вектор потерь
+    lse_ptr,         # [N] — сохраненные LSE для Backward
+    stride_logits_n, # Смещение по строкам
+    V,               # Размер словаря (152064)
+    BLOCK_SIZE: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    # Смещаем указатели на текущую строку токена
+    logits_ptr += row_idx * stride_logits_n
+    target_idx = tl.load(targets_ptr + row_idx)
+
+    # Игнорируемые токены (например, padding index -100)
+    valid = (target_idx >= 0) & (target_idx < V)
+    if not valid:
+        tl.store(loss_ptr + row_idx, 0.0)
+        tl.store(lse_ptr + row_idx, 0.0)
+    else:
+        # Аккумуляторы для Online LogSumExp в fp32
+        m_row = -float('inf')
+        d_row = 0.0
+        z_target = 0.0
+
+        # Стриминг по колонкам словаря блоками BLOCK_SIZE
+        for col_off in range(0, V, BLOCK_SIZE):
+            cols = col_off + tl.arange(0, BLOCK_SIZE)
+            mask = cols < V
+
+            # Загружаем блок логитов в fp32
+            z_chunk = tl.load(logits_ptr + cols, mask=mask, other=-float('inf')).to(tl.float32)
+
+            # 1. Находим локальный максимум блока
+            m_chunk = tl.max(z_chunk, axis=0)
+            m_new = tl.maximum(m_row, m_chunk)
+
+            # 2. Пересчитываем экспоненциальную сумму (Online Rescaling)
+            d_row = d_row * tl.exp(m_row - m_new) + tl.sum(tl.exp(z_chunk - m_new), axis=0)
+            m_row = m_new
+
+            # Запоминаем логит правильного токена z_{i, y_i}
+            target_mask = cols == target_idx
+            z_target += tl.sum(tl.where(target_mask, z_chunk, 0.0), axis=0)
+
+        # Итоговый LogSumExp и Loss
+        lse_i = m_row + tl.log(d_row)
+        loss_i = lse_i - z_target
+
+        tl.store(lse_ptr + row_idx, lse_i)
+        tl.store(loss_ptr + row_idx, loss_i)
+
+
+# =====================================================================
+# 2. BACKWARD KERNEL
+# =====================================================================
+@triton.autotune(
+    configs=[
+        triton.Config({'BLOCK_SIZE': 1024}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 2048}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 2048}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 4096}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 4096}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 8192}, num_warps=8, num_stages=2),
+        triton.Config({'BLOCK_SIZE': 8192}, num_warps=16, num_stages=2),
+    ],
+    key=['V'],
+)
+@triton.jit
+def _cross_entropy_bwd_kernel(
+    dloss_ptr,       # [N] — входящий градиент (обычно 1/N или dL)
+    logits_ptr,      # [N, V]
+    targets_ptr,     # [N]
+    lse_ptr,         # [N]
+    dlogits_ptr,     # [N, V] — вычисляемый dL/dZ
+    stride_logits_n,
+    stride_dlogits_n,
+    V,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row_idx = tl.program_id(0).to(tl.int64)
+    logits_ptr += row_idx * stride_logits_n
+    dlogits_ptr += row_idx * stride_dlogits_n
+    target_idx = tl.load(targets_ptr + row_idx)
+    dloss = tl.load(dloss_ptr + row_idx).to(tl.float32)
+
+    # Для padding токенов градиент нулевой
+    valid = (target_idx >= 0) & (target_idx < V) & (dloss != 0.0)
+    if not valid:
+        for col_off in range(0, V, BLOCK_SIZE):
+            cols = col_off + tl.arange(0, BLOCK_SIZE)
+            mask = cols < V
+            tl.store(dlogits_ptr + cols, 0.0, mask=mask)
+    else:
+        lse_i = tl.load(lse_ptr + row_idx).to(tl.float32)
+
+        # Стриминг по колонкам для вычисления (Softmax - OneHot) * dloss
+        for col_off in range(0, V, BLOCK_SIZE):
+            cols = col_off + tl.arange(0, BLOCK_SIZE)
+            mask = cols < V
+            z_chunk = tl.load(logits_ptr + cols, mask=mask, other=-float('inf')).to(tl.float32)
+
+            # Softmax(z) = exp(z - LSE)
+            prob = tl.exp(z_chunk - lse_i)
+
+            # dZ = (Prob - 1(j == target)) * dloss
+            is_target = cols == target_idx
+            dZ = tl.where(is_target, prob - 1.0, prob) * dloss
+
+            tl.store(dlogits_ptr + cols, dZ.to(dlogits_ptr.dtype.element_ty), mask=mask)
+
+
+# =====================================================================
+# 3. PYTORCH AUTOGRAD FUNCTION
+# =====================================================================
+class FusedCrossEntropyFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor, targets: torch.Tensor, ignore_index: int = -100):
+        logits = logits.contiguous()
+        targets = targets.contiguous()
+        shape_2d = logits.view(-1, logits.shape[-1])
+        targets_1d = targets.view(-1)
+        N, V = shape_2d.shape
+        loss = torch.empty(N, device=logits.device, dtype=torch.float32)
+        lse = torch.empty(N, device=logits.device, dtype=torch.float32)
+
+        grid = lambda meta: (N,)
+        _cross_entropy_fwd_kernel[grid](
+            shape_2d,
+            targets_1d,
+            loss,
+            lse,
+            shape_2d.stride(0),
+            V,
+        )
+        ctx.save_for_backward(shape_2d, targets_1d, lse)
+        ctx.ignore_index = ignore_index
+        return loss
+
+    @staticmethod
+    def backward(ctx, dloss: torch.Tensor):
+        logits, targets, lse = ctx.saved_tensors
+        dloss = dloss.contiguous()
+        N, V = logits.shape
+        if dloss.numel() == 1:
+            dloss_1d = dloss.expand(N).contiguous()
+        else:
+            dloss_1d = dloss.view(-1)
+        dlogits = torch.empty_like(logits)
+
+        grid = lambda meta: (N,)
+        _cross_entropy_bwd_kernel[grid](
+            dloss_1d,
+            logits,
+            targets,
+            lse,
+            dlogits,
+            logits.stride(0),
+            dlogits.stride(0),
+            V,
+        )
+        return dlogits, None, None
+
+
+def fused_cross_entropy(logits: torch.Tensor, targets: torch.Tensor, ignore_index: int = -100) -> torch.Tensor:
+    return FusedCrossEntropyFunction.apply(logits, targets, ignore_index)
+
+
+# =====================================================================
+# 4. FUSED LINEAR + CE (для экономии памяти и совместимости с patch.py)
+# =====================================================================
 IGNORE_INDEX = -100
 CHUNK = 256
 BLOCK = 4096
 NUM_WARPS = 8
-# Градиент (p - onehot) хранится в fp16. Мелкие p (< 6e-8) обнулились бы.
-# Умножаем на константу ДО записи и делим ПОСЛЕ GEMM (в fp32). Это не меняет математику.
 GRAD_SCALE = 256.0
 COMPUTE_DTYPE = torch.float16
 
 
 @triton.jit
 def _ce_stats_kernel(
-    X_ptr,            # логиты чанка [n, V]; при WRITE_GRAD в конце ЗАМЕНЯЮТСЯ градиентом*GRAD_SCALE
+    X_ptr,
     X_stride,
-    Y_ptr,            # метки [n] int64 (IGNORE = строка без loss)
-    Loss_ptr,         # loss строки [n] fp32 (0 для IGNORE)
-    Ent_ptr,          # энтропия распределения строки [n] fp32 (считается и для IGNORE)
-    Hit_ptr,          # 1.0 если argmax == метка (для IGNORE 0.0)
+    Y_ptr,
+    Loss_ptr,
+    Ent_ptr,
+    Hit_ptr,
     V,
     IGNORE: tl.constexpr,
     GRAD_SCALE: tl.constexpr,
@@ -75,7 +222,6 @@ def _ce_stats_kernel(
     y_safe = tl.where(valid, y, 0)
     x_y = tl.load(X_ptr + y_safe).to(tl.float32)
 
-    # Проход 1: online softmax (max m, сумма экспонент d) + индекс максимума.
     m = float("-inf")
     d = 0.0
     best = 0
@@ -83,8 +229,8 @@ def _ce_stats_kernel(
         cols = off + tl.arange(0, BLOCK)
         x = tl.load(X_ptr + cols, mask=cols < V, other=float("-inf")).to(tl.float32)
         blk_max = tl.max(x, 0)
-        blk_arg = tl.argmax(x, 0) + off          # первый максимум внутри блока
-        best = tl.where(blk_max > m, blk_arg, best)  # строго больше: при ничьей остаётся ранний
+        blk_arg = tl.argmax(x, 0) + off
+        best = tl.where(blk_max > m, blk_arg, best)
         m_new = tl.maximum(m, blk_max)
         d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), 0)
         m = m_new
@@ -92,7 +238,6 @@ def _ce_stats_kernel(
     tl.store(Loss_ptr + row, tl.where(valid, lse - x_y, 0.0))
     tl.store(Hit_ptr + row, tl.where(valid & (best == y), 1.0, 0.0))
 
-    # Проход 2: энтропия (нужен sum p*x) и, если надо, градиент softmax - onehot на месте логитов.
     scale = tl.where(valid, GRAD_SCALE, 0.0)
     px = 0.0
     for off in range(0, V, BLOCK):
@@ -108,16 +253,12 @@ def _ce_stats_kernel(
 
 
 class _LinearCE(torch.autograd.Function):
-    """h [M, D], weight [V, D], labels [M] -> (sum of row losses, loss_rows, entropy_rows, hit_rows).
-    Только первый выход дифференцируем; остальные - статистика для метрик TRL/Soup."""
-
     @staticmethod
     def forward(ctx, h, weight, labels):
         M, D = h.shape
         V = weight.shape[0]
         need_grad = ctx.needs_input_grad[0]
         hc = h.to(COMPUTE_DTYPE).contiguous()
-        # fp32-вес (после prepare_model_for_kbit_training) кастим ОДИН раз за вызов.
         Wc = weight if weight.dtype == COMPUTE_DTYPE else weight.to(COMPUTE_DTYPE)
         dev = h.device
         loss_rows = torch.empty(M, dtype=torch.float32, device=dev)
@@ -142,11 +283,55 @@ class _LinearCE(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out, *_):
         (grad_h,) = ctx.saved_tensors
-        g = grad_h.float() * (grad_out / GRAD_SCALE)   # fp32: grad_out может нести loss-scale
+        g = grad_h.float() * (grad_out / GRAD_SCALE)
         return g.to(ctx.h_dtype), None, None
 
 
 def linear_ce(h, weight, labels):
-    """Низкоуровневый вход. h [M,D] (строки УЖЕ выбраны и сдвинуты), labels [M] int64.
-    Возвращает (loss_sum, loss_rows, entropy_rows, hit_rows)."""
     return _LinearCE.apply(h, weight, labels.contiguous())
+
+
+# =====================================================================
+# 5. MONKEY-PATCH ДЛЯ CROSS-ENTROPY
+# =====================================================================
+def patch_qwen2_loss():
+    """Подменяет стандартный CrossEntropyLoss в PyTorch на наш Fused Cross-Entropy в Triton."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    orig_ce_forward = nn.CrossEntropyLoss.forward
+    orig_f_cross_entropy = F.cross_entropy
+
+    def custom_ce_forward(self, input: torch.Tensor, target: torch.Tensor):
+        # Безопасный fallback для CPU, весов классов и label_smoothing
+        if not input.is_cuda or self.weight is not None or getattr(self, "label_smoothing", 0.0) != 0.0:
+            return orig_ce_forward(self, input, target)
+
+        ignore_idx = getattr(self, "ignore_index", -100)
+        losses = fused_cross_entropy(input, target, ignore_index=ignore_idx)
+
+        if self.reduction == "mean":
+            valid_mask = target.view(-1) != ignore_idx
+            return losses.sum() / valid_mask.sum().clamp(min=1)
+        elif self.reduction == "sum":
+            return losses.sum()
+        return losses.view_as(target)
+
+    def custom_f_cross_entropy(input, target, weight=None, size_average=None, ignore_index=-100,
+                               reduce=None, reduction="mean", label_smoothing=0.0):
+        if not input.is_cuda or weight is not None or label_smoothing != 0.0:
+            return orig_f_cross_entropy(input, target, weight=weight, size_average=size_average,
+                                        ignore_index=ignore_index, reduce=reduce,
+                                        reduction=reduction, label_smoothing=label_smoothing)
+
+        losses = fused_cross_entropy(input, target, ignore_index=ignore_index)
+        if reduction == "mean":
+            valid_mask = target.view(-1) != ignore_index
+            return losses.sum() / valid_mask.sum().clamp(min=1)
+        elif reduction == "sum":
+            return losses.sum()
+        return losses.view_as(target)
+
+    nn.CrossEntropyLoss.forward = custom_ce_forward
+    F.cross_entropy = custom_f_cross_entropy
+

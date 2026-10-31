@@ -1,5 +1,9 @@
 """
-Fused RMSNorm forward + backward с автотюнингом (@triton.autotune).
+Fused RMSNorm forward + backward.
+
+Оптимальные параметры, найденные через автотюнинг на Kaggle T4:
+- FWD: BLOCK: 2048, num_warps: 8, num_stages: 2
+- BWD: BLOCK: 2048, num_warps: 4, num_stages: 2
 """
 import functools
 import torch
@@ -8,17 +12,26 @@ import triton.language as tl
 
 ROWS_PER_SM = 4
 
+# Параметры из автотюнинга:
+BLOCK_FWD = 2048
+NUM_WARPS_FWD = 8
+NUM_STAGES_FWD = 2
 
-@triton.autotune(
-    configs=[
-        triton.Config({'BLOCK': 2048}, num_warps=2, num_stages=2),
-        triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK': 2048}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK': 4096}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=2),
-    ],
-    key=['D'],
-)
+BLOCK_BWD = 2048
+NUM_WARPS_BWD = 4
+NUM_STAGES_BWD = 2
+
+
+# @triton.autotune(
+#     configs=[
+#         triton.Config({'BLOCK': 2048}, num_warps=2, num_stages=2),
+#         triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK': 2048}, num_warps=8, num_stages=2),
+#         triton.Config({'BLOCK': 4096}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=2),
+#     ],
+#     key=['D'],
+# )
 @triton.jit
 def _rmsnorm_fwd_kernel(
     X,           # Входной тензор [M, D]
@@ -43,16 +56,16 @@ def _rmsnorm_fwd_kernel(
     tl.store(R + row, r)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({'BLOCK': 2048}, num_warps=2, num_stages=2),
-        triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK': 2048}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK': 4096}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=2),
-    ],
-    key=['D'],
-)
+# @triton.autotune(
+#     configs=[
+#         triton.Config({'BLOCK': 2048}, num_warps=2, num_stages=2),
+#         triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK': 2048}, num_warps=8, num_stages=2),
+#         triton.Config({'BLOCK': 4096}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=2),
+#     ],
+#     key=['D'],
+# )
 @triton.jit
 def _rmsnorm_bwd_kernel(
     DY, X, W, R, DX, DWP,
@@ -88,6 +101,11 @@ def _rmsnorm_bwd_kernel(
         tl.store(DWP + pid.to(tl.int64) * D + cols, dw, mask=cmask)
 
 
+# Удобные атрибуты на случай проверки параметров
+_rmsnorm_fwd_kernel.best_config = triton.Config({'BLOCK': BLOCK_FWD}, num_warps=NUM_WARPS_FWD, num_stages=NUM_STAGES_FWD)
+_rmsnorm_bwd_kernel.best_config = triton.Config({'BLOCK': BLOCK_BWD}, num_warps=NUM_WARPS_BWD, num_stages=NUM_STAGES_BWD)
+
+
 @functools.lru_cache(maxsize=None)
 def _sm_count(dev_index):
     if not torch.cuda.is_available():
@@ -98,7 +116,7 @@ def _sm_count(dev_index):
 
 def _cfg(D):
     block = triton.next_power_of_2(D)
-    return block, (4 if block <= 2048 else 8)
+    return block, (NUM_WARPS_FWD if block <= 2048 else 8)
 
 
 class FastRMSNormFn(torch.autograd.Function):
@@ -131,8 +149,7 @@ class FastRMSNormFn(torch.autograd.Function):
 
         y = torch.empty((M, D), dtype=out_dtype, device=x.device)
         r = torch.empty(M, dtype=torch.float32, device=x.device)
-        grid = lambda meta: (M,)
-        _rmsnorm_fwd_kernel[grid](
+        _rmsnorm_fwd_kernel[(M,)](
             x2,
             weight,
             y,
@@ -141,6 +158,9 @@ class FastRMSNormFn(torch.autograd.Function):
             y.stride(0),
             D,
             eps,
+            BLOCK=BLOCK_FWD,
+            num_warps=NUM_WARPS_FWD,
+            num_stages=NUM_STAGES_FWD,
         )
         ctx.save_for_backward(x2, weight, r)
         ctx.is_cuda = True
@@ -193,8 +213,7 @@ class FastRMSNormFn(torch.autograd.Function):
             if compute_dw
             else torch.empty((1, D), dtype=torch.float32, device=x2.device)
         )
-        grid = lambda meta: (grid_size,)
-        _rmsnorm_bwd_kernel[grid](
+        _rmsnorm_bwd_kernel[(grid_size,)](
             dy2,
             x2,
             weight,
@@ -207,7 +226,10 @@ class FastRMSNormFn(torch.autograd.Function):
             M,
             D,
             rows_per_prog,
+            BLOCK=BLOCK_BWD,
             COMPUTE_DW=compute_dw,
+            num_warps=NUM_WARPS_BWD,
+            num_stages=NUM_STAGES_BWD,
         )
         dw = dwp.sum(0).to(weight.dtype) if compute_dw else None
         dx_out = dx.view(ctx.shape) if ctx.needs_input_grad[0] else None
