@@ -11,6 +11,15 @@ import triton.language as tl
 
 #BLOCK = 1024
 
+@triton.autotune(
+    configs=[
+        triton.Config({'BLOCK': 512}, num_warps=2, num_stages=2),
+        triton.Config({'BLOCK': 1024}, num_warps=4, num_stages=2),
+        triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=3),
+        triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=3),
+    ],
+    key=['n_elements'],
+)
 @triton.jit
 def example_swiglu_fwd_kernel(gate_ptr, up_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -28,7 +37,7 @@ def example_swiglu_fwd_kernel(gate_ptr, up_ptr, out_ptr, n_elements, BLOCK: tl.c
         triton.Config({'BLOCK': 2048}, num_warps=4, num_stages=3),
         triton.Config({'BLOCK': 4096}, num_warps=8, num_stages=3),
     ],
-    key=['n'],
+    key=['n_elements'],
 )
 @triton.jit
 def example_swiglu_bwd_kernel(grad_ptr, gate_ptr, up_ptr, dgate_ptr, dup_ptr, n_elements,
