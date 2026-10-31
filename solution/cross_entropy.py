@@ -7,20 +7,34 @@ import triton
 import triton.language as tl
 
 # =====================================================================
+# Оптимальные параметры, найденные через автотюнинг на Kaggle T4:
+# FWD: BLOCK_SIZE: 8192, num_warps: 8, num_stages: 2
+# BWD: BLOCK_SIZE: 2048, num_warps: 8, num_stages: 2
+# =====================================================================
+BLOCK_SIZE_FWD = 8192
+NUM_WARPS_FWD = 8
+NUM_STAGES_FWD = 2
+
+BLOCK_SIZE_BWD = 2048
+NUM_WARPS_BWD = 8
+NUM_STAGES_BWD = 2
+
+
+# =====================================================================
 # 1. FORWARD KERNEL (Stream over Vocabulary columns in SRAM)
 # =====================================================================
-@triton.autotune(
-    configs=[
-        triton.Config({'BLOCK_SIZE': 1024}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 2048}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 2048}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 4096}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 4096}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 8192}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 8192}, num_warps=16, num_stages=2),
-    ],
-    key=['V'],
-)
+# @triton.autotune(
+#     configs=[
+#         triton.Config({'BLOCK_SIZE': 1024}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 2048}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 2048}, num_warps=8, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 4096}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 4096}, num_warps=8, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 8192}, num_warps=8, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 8192}, num_warps=16, num_stages=2),
+#     ],
+#     key=['V'],
+# )
 @triton.jit
 def _cross_entropy_fwd_kernel(
     logits_ptr,      # [N, V] — логиты
@@ -78,18 +92,18 @@ def _cross_entropy_fwd_kernel(
 # =====================================================================
 # 2. BACKWARD KERNEL
 # =====================================================================
-@triton.autotune(
-    configs=[
-        triton.Config({'BLOCK_SIZE': 1024}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 2048}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 2048}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 4096}, num_warps=4, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 4096}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 8192}, num_warps=8, num_stages=2),
-        triton.Config({'BLOCK_SIZE': 8192}, num_warps=16, num_stages=2),
-    ],
-    key=['V'],
-)
+# @triton.autotune(
+#     configs=[
+#         triton.Config({'BLOCK_SIZE': 1024}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 2048}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 2048}, num_warps=8, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 4096}, num_warps=4, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 4096}, num_warps=8, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 8192}, num_warps=8, num_stages=2),
+#         triton.Config({'BLOCK_SIZE': 8192}, num_warps=16, num_stages=2),
+#     ],
+#     key=['V'],
+# )
 @triton.jit
 def _cross_entropy_bwd_kernel(
     dloss_ptr,       # [N] — входящий градиент (обычно 1/N или dL)
@@ -134,6 +148,11 @@ def _cross_entropy_bwd_kernel(
             tl.store(dlogits_ptr + cols, dZ.to(dlogits_ptr.dtype.element_ty), mask=mask)
 
 
+# Удобные атрибуты на случай проверки параметров
+_cross_entropy_fwd_kernel.best_config = triton.Config({'BLOCK_SIZE': BLOCK_SIZE_FWD}, num_warps=NUM_WARPS_FWD, num_stages=NUM_STAGES_FWD)
+_cross_entropy_bwd_kernel.best_config = triton.Config({'BLOCK_SIZE': BLOCK_SIZE_BWD}, num_warps=NUM_WARPS_BWD, num_stages=NUM_STAGES_BWD)
+
+
 # =====================================================================
 # 3. PYTORCH AUTOGRAD FUNCTION
 # =====================================================================
@@ -148,14 +167,16 @@ class FusedCrossEntropyFunction(torch.autograd.Function):
         loss = torch.empty(N, device=logits.device, dtype=torch.float32)
         lse = torch.empty(N, device=logits.device, dtype=torch.float32)
 
-        grid = lambda meta: (N,)
-        _cross_entropy_fwd_kernel[grid](
+        _cross_entropy_fwd_kernel[(N,)](
             shape_2d,
             targets_1d,
             loss,
             lse,
             shape_2d.stride(0),
             V,
+            BLOCK_SIZE=BLOCK_SIZE_FWD,
+            num_warps=NUM_WARPS_FWD,
+            num_stages=NUM_STAGES_FWD,
         )
         ctx.save_for_backward(shape_2d, targets_1d, lse)
         ctx.ignore_index = ignore_index
@@ -172,8 +193,7 @@ class FusedCrossEntropyFunction(torch.autograd.Function):
             dloss_1d = dloss.view(-1)
         dlogits = torch.empty_like(logits)
 
-        grid = lambda meta: (N,)
-        _cross_entropy_bwd_kernel[grid](
+        _cross_entropy_bwd_kernel[(N,)](
             dloss_1d,
             logits,
             targets,
@@ -182,6 +202,9 @@ class FusedCrossEntropyFunction(torch.autograd.Function):
             logits.stride(0),
             dlogits.stride(0),
             V,
+            BLOCK_SIZE=BLOCK_SIZE_BWD,
+            num_warps=NUM_WARPS_BWD,
+            num_stages=NUM_STAGES_BWD,
         )
         return dlogits, None, None
 
