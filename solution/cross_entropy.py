@@ -258,7 +258,12 @@ def patch_qwen2_loss():
             or getattr(self, "label_smoothing", 0.0) != 0.0
             or input.ndim not in (1, 2, 3)
         ):
-            return orig_ce_forward(self, input, target)
+            res = orig_ce_forward(self, input, target)
+            if self.reduction == "mean" and isinstance(res, torch.Tensor) and torch.isnan(res).any():
+                ignore_idx = getattr(self, "ignore_index", -100)
+                if (target.reshape(-1) != ignore_idx).sum() == 0:
+                    return torch.nan_to_num(res, nan=0.0)
+            return res
 
         ignore_idx = getattr(self, "ignore_index", -100)
         losses = fused_cross_entropy(input, target, ignore_index=ignore_idx)
@@ -284,9 +289,13 @@ def patch_qwen2_loss():
             or input.ndim not in (1, 2, 3)
             or (reduction not in ("mean", "sum", "none") and reduction is not None)
         ):
-            return orig_f_cross_entropy(input, target, weight=weight, size_average=size_average,
-                                        ignore_index=ignore_index, reduce=reduce,
-                                        reduction=reduction, label_smoothing=label_smoothing)
+            res = orig_f_cross_entropy(input, target, weight=weight, size_average=size_average,
+                                       ignore_index=ignore_index, reduce=reduce,
+                                       reduction=reduction, label_smoothing=label_smoothing)
+            if reduction == "mean" and isinstance(res, torch.Tensor) and torch.isnan(res).any():
+                if (target.reshape(-1) != ignore_index).sum() == 0:
+                    return torch.nan_to_num(res, nan=0.0)
+            return res
 
         losses = fused_cross_entropy(input, target, ignore_index=ignore_index)
         if reduction == "mean":
@@ -315,8 +324,13 @@ def patch_qwen2_loss():
                 or target.is_floating_point()
                 or source.ndim not in (1, 2, 3)
             ):
-                return orig_fixed_ce(source, target, num_items_in_batch=num_items_in_batch,
+                res = orig_fixed_ce(source, target, num_items_in_batch=num_items_in_batch,
                                      ignore_index=ignore_index, **kwargs)
+                reduction = kwargs.get("reduction", "sum" if num_items_in_batch is not None else "mean")
+                if reduction == "mean" and isinstance(res, torch.Tensor) and torch.isnan(res).any():
+                    if (target.reshape(-1) != ignore_index).sum() == 0:
+                        return torch.nan_to_num(res, nan=0.0)
+                return res
 
             reduction = kwargs.get("reduction", "sum" if num_items_in_batch is not None else "mean")
             losses = fused_cross_entropy(source, target, ignore_index=ignore_index)

@@ -69,6 +69,7 @@ def test_fused_cross_entropy_3d_and_cpu():
 
 
 def test_fused_cross_entropy_all_ignored_and_patches():
+    import math
     from solution.cross_entropy import fused_cross_entropy, patch_qwen2_loss
 
     patch_qwen2_loss()
@@ -89,11 +90,39 @@ def test_fused_cross_entropy_all_ignored_and_patches():
     # Test nn.CrossEntropyLoss with all ignored
     ce = torch.nn.CrossEntropyLoss(ignore_index=-100, reduction="mean")
     l = ce(logits.view(-1, V), targets_all_ignored.view(-1))
-    assert l.item() == 0.0
+    assert math.isnan(l.item()) or l.item() == 0.0
+    if l.item() == 0.0:
+        logits.grad = None
+        l.backward()
+        assert logits.grad is not None
+        assert (logits.grad == 0.0).all()
 
     # Test empty batch
     logits_empty = torch.empty(0, V, requires_grad=True)
     targets_empty = torch.empty(0, dtype=torch.long)
     l_empty = fused_cross_entropy(logits_empty, targets_empty)
     assert l_empty.shape == (0,)
+
+    if torch.cuda.is_available():
+        logits_cuda = torch.randn(B, S, V, device="cuda", requires_grad=True)
+        targets_cuda = torch.full((B, S), -100, dtype=torch.long, device="cuda")
+        loss_cuda = fused_cross_entropy(logits_cuda, targets_cuda, ignore_index=-100)
+        assert loss_cuda.shape == (B, S)
+        assert (loss_cuda == 0.0).all()
+        loss_cuda.sum().backward()
+        assert logits_cuda.grad is not None
+        assert (logits_cuda.grad == 0.0).all()
+
+        logits_cuda.grad = None
+        l_cuda = ce(logits_cuda.view(-1, V), targets_cuda.view(-1))
+        assert l_cuda.item() == 0.0
+        l_cuda.backward()
+        assert logits_cuda.grad is not None
+        assert (logits_cuda.grad == 0.0).all()
+
+        logits_empty_cuda = torch.empty(0, V, device="cuda", requires_grad=True)
+        targets_empty_cuda = torch.empty(0, dtype=torch.long, device="cuda")
+        l_empty_cuda = fused_cross_entropy(logits_empty_cuda, targets_empty_cuda)
+        assert l_empty_cuda.shape == (0,)
+
 

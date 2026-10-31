@@ -102,6 +102,17 @@ class FastRoPEFn(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
         # x: [B, H, S, D]
         # cos, sin: broadcastable to [B, H, S, D]
+        if getattr(cos, "ndim", 0) == 2:
+            cos = cos.unsqueeze(0).unsqueeze(1)
+            sin = sin.unsqueeze(0).unsqueeze(1)
+        elif getattr(cos, "ndim", 0) == 3:
+            cos = cos.unsqueeze(1)
+            sin = sin.unsqueeze(1)
+
+        if getattr(x, "ndim", 0) == 4 and getattr(cos, "ndim", 0) == 4 and x.shape[0] == 0 and cos.shape[0] != 0:
+            cos = cos[:0]
+            sin = sin[:0]
+
         if (
             not getattr(x, "is_cuda", False)
             or not getattr(cos, "is_cuda", False)
@@ -154,8 +165,11 @@ class FastRoPEFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        if not ctx.needs_input_grad[0] or grad_output.numel() == 0:
+        if not ctx.needs_input_grad[0]:
             return None, None, None
+
+        if grad_output.numel() == 0:
+            return torch.empty_like(grad_output), None, None
 
         cos, sin = ctx.saved_tensors
         if not getattr(ctx, "is_cuda", True) or not getattr(grad_output, "is_cuda", False):

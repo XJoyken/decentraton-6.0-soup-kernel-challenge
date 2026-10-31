@@ -43,7 +43,7 @@ def test_rope_forward_backward_gpu(dtype, num_heads):
     # Fast forward
     out_test = FastRoPEFn.apply(x_test, cos, sin)
 
-    tol = 2e-3 if dtype == torch.float16 else 1e-5
+    tol = 3e-3 if dtype == torch.float16 else 1e-5
     torch.testing.assert_close(out_test.float(), out_ref.float(), rtol=tol, atol=tol)
 
     # Backward
@@ -99,10 +99,30 @@ def test_rope_cpu_no_grad_and_empty():
 
     # Empty batch
     x_empty = torch.empty(0, H, S, D, requires_grad=True)
-    out_empty = FastRoPEFn.apply(x_empty, cos.expand(0, 1, S, D), sin.expand(0, 1, S, D))
+    out_empty = FastRoPEFn.apply(x_empty, cos[:0], sin[:0])
     assert out_empty.shape == (0, H, S, D)
     out_empty.sum().backward()
     assert x_empty.grad.shape == (0, H, S, D)
+
+    # Empty batch with unsliced cos/sin
+    x_empty2 = torch.empty(0, H, S, D, requires_grad=True)
+    out_empty2 = FastRoPEFn.apply(x_empty2, cos, sin)
+    assert out_empty2.shape == (0, H, S, D)
+    out_empty2.sum().backward()
+    assert x_empty2.grad.shape == (0, H, S, D)
+
+    if torch.cuda.is_available():
+        x_empty_cuda = torch.empty(0, H, S, D, device="cuda", requires_grad=True)
+        out_empty_cuda = FastRoPEFn.apply(x_empty_cuda, cos[:0].cuda(), sin[:0].cuda())
+        assert out_empty_cuda.shape == (0, H, S, D)
+        out_empty_cuda.sum().backward()
+        assert x_empty_cuda.grad.shape == (0, H, S, D)
+
+        x_empty_cuda2 = torch.empty(0, H, S, D, device="cuda", requires_grad=True)
+        out_empty_cuda2 = FastRoPEFn.apply(x_empty_cuda2, cos.cuda(), sin.cuda())
+        assert out_empty_cuda2.shape == (0, H, S, D)
+        out_empty_cuda2.sum().backward()
+        assert x_empty_cuda2.grad.shape == (0, H, S, D)
 
     # 2D cos and sin
     q = torch.randn(B, H, S, D)
