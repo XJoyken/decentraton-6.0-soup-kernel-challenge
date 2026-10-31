@@ -13,7 +13,7 @@ from .patch import patch_all, STATS
 
 def apply():
     patch_qwen2_mlp()   # пример из шаблона: даёт память, но НЕ считается нашим кернелом
-    patch_all()         # наши кернелы
+    #patch_all()         # наши кернелы
 
 
 __all__ = ["apply", "STATS"]
