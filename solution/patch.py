@@ -138,8 +138,8 @@ def patch_qwen2_model():
             kw = dict(kwargs)
 
         total_tokens = B * max_len
-        # Only unpad MLP when padding is substantial (>15%) to avoid 112 gather/scatter launches exceeding math savings
-        has_valid_indices = (0 < n_valid < int(0.85 * total_tokens))
+        # Unpad MLP whenever there is at least 1 pad token in the batch (including peak-memory batch)
+        has_valid_indices = (0 < n_valid < total_tokens)
         if has_valid_indices:
             valid_mask = (attention_mask_pruned.reshape(-1) != 0)
             valid_indices = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)

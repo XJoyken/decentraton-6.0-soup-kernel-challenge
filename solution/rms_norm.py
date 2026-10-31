@@ -2,7 +2,7 @@
 Fused RMSNorm forward + backward.
 
 Оптимальные параметры, найденные через автотюнинг на Kaggle T4:
-- FWD: BLOCK: 2048, num_warps: 8, num_stages: 2
+- FWD: BLOCK: 2048, num_warps: 4, num_stages: 2
 - BWD: BLOCK: 2048, num_warps: 4, num_stages: 2
 """
 import functools
@@ -14,7 +14,7 @@ ROWS_PER_SM = 4
 
 # Параметры из автотюнинга:
 BLOCK_FWD = 2048
-NUM_WARPS_FWD = 8
+NUM_WARPS_FWD = 4
 NUM_STAGES_FWD = 2
 
 BLOCK_BWD = 2048
@@ -152,6 +152,7 @@ class FastRMSNormFn(torch.autograd.Function):
         y = torch.empty((M, D), dtype=out_dtype, device=x.device)
         r = torch.empty(M, dtype=torch.float32, device=x.device)
         block_fwd = max(BLOCK_FWD, triton.next_power_of_2(D))
+        num_warps_fwd = NUM_WARPS_FWD if block_fwd <= 2048 else 8
         _rmsnorm_fwd_kernel[(M,)](
             x2,
             weight,
@@ -162,7 +163,7 @@ class FastRMSNormFn(torch.autograd.Function):
             D,
             eps,
             BLOCK=block_fwd,
-            num_warps=NUM_WARPS_FWD,
+            num_warps=num_warps_fwd,
             num_stages=NUM_STAGES_FWD,
         )
         ctx.save_for_backward(x2, weight, r)
@@ -176,7 +177,7 @@ class FastRMSNormFn(torch.autograd.Function):
         if not ctx.needs_input_grad[0] and not ctx.needs_input_grad[1]:
             return None, None, None
 
-        if not getattr(ctx, "is_cuda", True) or not getattr(dy, "is_cuda", False):
+        if not getattr(ctx, "is_cuda", True):
             # CPU fallback backward via autograd
             x, weight = ctx.saved_tensors
             with torch.enable_grad():
@@ -193,6 +194,8 @@ class FastRMSNormFn(torch.autograd.Function):
             return dx, dw, None
 
         x2, weight, r = ctx.saved_tensors
+        if not getattr(dy, "is_cuda", False):
+            dy = dy.to(x2.device)
         shape = dy.shape
         D = shape[-1]
         M = x2.shape[0]
@@ -222,6 +225,7 @@ class FastRMSNormFn(torch.autograd.Function):
             dwp = torch.empty((grid_size, D), dtype=torch.float32, device=x2.device)
 
         block_bwd = max(BLOCK_BWD, triton.next_power_of_2(D))
+        num_warps_bwd = NUM_WARPS_BWD if block_bwd <= 2048 else 8
         _rmsnorm_bwd_kernel[(grid_size,)](
             dy2,
             x2,
@@ -237,7 +241,7 @@ class FastRMSNormFn(torch.autograd.Function):
             rows_per_prog,
             BLOCK=block_bwd,
             COMPUTE_DW=compute_dw,
-            num_warps=NUM_WARPS_BWD,
+            num_warps=num_warps_bwd,
             num_stages=NUM_STAGES_BWD,
         )
         dw = dwp.sum(0).to(weight.dtype) if compute_dw else None

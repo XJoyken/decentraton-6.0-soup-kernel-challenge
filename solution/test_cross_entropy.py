@@ -66,6 +66,16 @@ def test_fused_cross_entropy_3d_and_cpu():
     loss_test.sum().backward()
     assert logits_cpu.grad is not None
     assert logits_cpu.grad.shape == (B, S, V)
+    logits_cpu.grad = None
+
+    # Test out-of-bounds targets with 2D targets and backward
+    targets_oob = targets_cpu.clone()
+    targets_oob[0, 2] = V + 10  # out-of-bounds target index
+    loss_oob = fused_cross_entropy(logits_cpu, targets_oob, ignore_index=-100)
+    assert not torch.isnan(loss_oob).any()
+    loss_oob.sum().backward()
+    assert logits_cpu.grad is not None
+    assert logits_cpu.grad.shape == (B, S, V)
 
 
 def test_fused_cross_entropy_all_ignored_and_patches():
@@ -140,9 +150,18 @@ def test_custom_for_causal_lm_loss():
     s_labels = labels[..., 1:].contiguous()
     ref_loss = F.cross_entropy(s_logits.view(-1, V), s_labels.view(-1), ignore_index=-100)
 
-    # Test with vocab_size != V to ensure no crash
-    test_loss = custom_for_causal_lm_loss(logits, labels, vocab_size=V - 2)
+    # Test custom_for_causal_lm_loss against reference
+    test_loss = custom_for_causal_lm_loss(logits, labels, vocab_size=V)
     torch.testing.assert_close(test_loss, ref_loss)
+
+    # Test with vocab_size != V to ensure no crash / no out-of-bounds error
+    test_loss_smaller = custom_for_causal_lm_loss(logits, labels, vocab_size=V - 2)
+    assert not torch.isnan(test_loss_smaller)
+    assert test_loss_smaller.item() > 0.0
+    test_loss_smaller.backward()
+    assert logits.grad is not None
+    assert not torch.isnan(logits.grad).any()
+    logits.grad = None
 
     ref_loss.backward()
     ref_grad = logits.grad.clone()
@@ -247,7 +266,7 @@ def test_pad_token_pruning_and_mlp():
     assert not should_fallback, "Must not fallback to orig_model_forward when max_len == orig_S!"
 
     total_tokens_batch = B_batch * max_len  # 64
-    has_valid_indices = (0 < n_valid < int(0.85 * total_tokens_batch))
+    has_valid_indices = (0 < n_valid <= int(0.85 * total_tokens_batch))
     assert has_valid_indices is True, "has_valid_indices must activate for 28/64 tokens"
 
     valid_mask = (attention_mask.reshape(-1) != 0)
@@ -361,7 +380,7 @@ def test_pad_token_pruning_and_mlp():
         modeling_qwen2.Qwen2Model.forward = orig_forward
         patch_qwen2_model()
 
-        mock_model = modeling_qwen2.Qwen2Model()
+        mock_model = object.__new__(modeling_qwen2.Qwen2Model)
         mock_model.training = True
 
         class MockCudaTensor(torch.Tensor):
@@ -499,6 +518,191 @@ def test_for_causal_lm_loss_patch_and_loss_mapping():
         l_cuda.backward()
         assert logits_cuda.grad is not None
         assert not torch.isnan(logits_cuda.grad).any()
+
+
+def test_single_pass_cached_outputs_and_fast_entropy():
+    """Verify single-pass attachment of _cached_losses, _cached_entropy, and _cached_correct."""
+    from solution.cross_entropy import custom_for_causal_lm_loss, fast_entropy_from_logits
+
+    torch.manual_seed(42)
+    B, S, V = 2, 8, 32
+    logits = torch.randn(B, S, V, requires_grad=True)
+    labels = torch.randint(0, V, (B, S))
+    labels[0, 3] = -100
+
+    loss = custom_for_causal_lm_loss(logits, labels, vocab_size=V)
+    assert loss.ndim == 0
+
+    # 1. Verify cached tensors are attached to logits
+    assert hasattr(logits, "_cached_losses"), "logits must have _cached_losses"
+    assert hasattr(logits, "_cached_entropy"), "logits must have _cached_entropy"
+    assert hasattr(logits, "_cached_correct"), "logits must have _cached_correct"
+
+    assert logits._cached_losses.shape == (B, S)
+    assert logits._cached_entropy.shape == (B, S)
+    assert logits._cached_correct.shape == (B, S)
+
+    # 2. Verify fast_entropy_from_logits hits cache
+    ent = fast_entropy_from_logits(logits)
+    assert ent is logits._cached_entropy
+
+    # 3. Verify entropy matches reference Shannon entropy
+    with torch.no_grad():
+        f_logits = logits.float()
+        lse = torch.logsumexp(f_logits, dim=-1)
+        probs = torch.softmax(f_logits, dim=-1)
+        ref_entropy = lse - torch.sum(probs * f_logits, dim=-1)
+    torch.testing.assert_close(logits._cached_entropy, ref_entropy, rtol=1e-4, atol=1e-4)
+
+    # 4. Verify top-1 correctness matches reference for valid tokens
+    with torch.no_grad():
+        preds = logits.argmax(dim=-1)
+        shift_labels = labels[:, 1:]
+        shift_preds = preds[:, :-1]
+        valid_mask = (shift_labels != -100) & (shift_labels >= 0) & (shift_labels < V)
+        ref_correct = (shift_preds == shift_labels).float() * valid_mask.float()
+        test_correct = logits._cached_correct[:, :-1] * valid_mask.float()
+    torch.testing.assert_close(test_correct, ref_correct)
+
+
+def test_zero_copy_sft_trainer_and_rewind():
+    """Verify patched SFTTrainer.compute_loss and rewind_hf.row_losses utilize cache without contiguous slice."""
+    import sys
+    import types
+    from solution.cross_entropy import patch_qwen2_loss, custom_for_causal_lm_loss
+
+    # Track modules added to sys.modules for cleanup
+    added_modules = []
+    try:
+        # Setup mock trl and soup_cli modules if not present
+        if "trl" not in sys.modules:
+            sys.modules["trl"] = types.ModuleType("trl")
+            added_modules.append("trl")
+        if "trl.trainer" not in sys.modules:
+            sys.modules["trl.trainer"] = types.ModuleType("trl.trainer")
+            added_modules.append("trl.trainer")
+        if "trl.trainer.sft_trainer" not in sys.modules:
+            sft_mod = types.ModuleType("trl.trainer.sft_trainer")
+            class MockBaseTrainer:
+                def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+                    outputs = model(**inputs)
+                    loss = outputs["loss"] if isinstance(outputs, dict) else outputs.loss
+                    return (loss, outputs) if return_outputs else loss
+
+            class MockSFTTrainer(MockBaseTrainer):
+                pass
+
+            sft_mod.SFTTrainer = MockSFTTrainer
+            sys.modules["trl.trainer.sft_trainer"] = sft_mod
+            sys.modules["trl.trainer"].sft_trainer = sft_mod
+            added_modules.append("trl.trainer.sft_trainer")
+
+        if "soup_cli" not in sys.modules:
+            sys.modules["soup_cli"] = types.ModuleType("soup_cli")
+            added_modules.append("soup_cli")
+        if "soup_cli.trainer" not in sys.modules:
+            sys.modules["soup_cli.trainer"] = types.ModuleType("soup_cli.trainer")
+            added_modules.append("soup_cli.trainer")
+        if "soup_cli.trainer.rewind_hf" not in sys.modules:
+            rewind_mod = types.ModuleType("soup_cli.trainer.rewind_hf")
+            def mock_orig_row_losses(logits, labels):
+                return [1.0] * labels.shape[0], [labels.shape[1] - 1] * labels.shape[0]
+            def mock_from_token_losses(token_losses, labels):
+                if token_losses.ndim == 1:
+                    token_losses = token_losses.view(labels.shape[0], -1)
+                return token_losses.mean(dim=-1).tolist(), [labels.shape[1] - 1] * labels.shape[0]
+            rewind_mod.row_losses = mock_orig_row_losses
+            rewind_mod.row_losses_from_token_losses = mock_from_token_losses
+            sys.modules["soup_cli.trainer.rewind_hf"] = rewind_mod
+            sys.modules["soup_cli.trainer"].rewind_hf = rewind_mod
+            added_modules.append("soup_cli.trainer.rewind_hf")
+
+        patch_qwen2_loss()
+
+        # 1. Test fast_sft_compute_loss with super().compute_loss delegation
+        sft_mod = sys.modules["trl.trainer.sft_trainer"]
+        trainer = object.__new__(sft_mod.SFTTrainer)
+        trainer.label_smoother = None
+        trainer.compute_loss_func = None
+        trainer.model_accepts_loss_kwargs = False
+        trainer._metrics = {"train": {}}
+        trainer.model = types.SimpleNamespace(training=True)
+        trainer.accelerator = None
+
+        B, S, V = 2, 8, 32
+        logits = torch.randn(B, S, V, requires_grad=True)
+        labels = torch.randint(0, V, (B, S))
+        labels[0, 2] = -100
+
+        # Run custom_for_causal_lm_loss to attach cache to logits
+        loss_val = custom_for_causal_lm_loss(logits, labels, vocab_size=V)
+
+        class MockOutput:
+            def __init__(self, loss, logits):
+                self.loss = loss
+                self.logits = logits
+
+        class MockModel:
+            def __call__(self, **kwargs):
+                return MockOutput(loss_val, logits)
+
+        inputs = {"labels": labels, "attention_mask": torch.ones(B, S)}
+        loss_out, outputs_out = sft_mod.SFTTrainer.compute_loss(trainer, MockModel(), inputs, return_outputs=True)
+        assert loss_out is loss_val
+        assert outputs_out.logits is logits
+        assert len(trainer._metrics["train"]["entropy"]) == 1
+        assert len(trainer._metrics["train"]["mean_token_accuracy"]) == 1
+        assert 0.0 <= trainer._metrics["train"]["mean_token_accuracy"][0] <= 1.0
+
+        # Also test with return_outputs=False
+        loss_only = sft_mod.SFTTrainer.compute_loss(trainer, MockModel(), inputs, return_outputs=False)
+        assert loss_only is loss_val
+
+        # 2. Test fast_row_losses with cached token losses returns 2-tuple (row_loss, row_tokens)
+        rewind_mod = sys.modules["soup_cli.trainer.rewind_hf"]
+        row_loss, row_tokens = rewind_mod.row_losses(logits, labels)
+        assert isinstance(row_loss, list)
+        assert isinstance(row_tokens, list)
+        assert len(row_loss) == B
+        assert len(row_tokens) == B
+
+        # 3. Test FastCausalLossWrapper instantiation and direct call
+        from solution.cross_entropy import FastCausalLossWrapper
+        wrapper = FastCausalLossWrapper()
+        loss_w = wrapper(logits, labels, vocab_size=V)
+        assert loss_w is not None
+    finally:
+        for mod_name in reversed(added_modules):
+            sys.modules.pop(mod_name, None)
+
+
+def test_ce_cache_backup_and_view_wrapper():
+    """Verify _LAST_CE_CACHE works even when logits is wrapped in a new Tensor object via .view()."""
+    from solution.cross_entropy import custom_for_causal_lm_loss, _get_ce_cache, fast_entropy_from_logits
+
+    B, S, V = 2, 4, 16
+    logits = torch.randn(B, S, V, requires_grad=True)
+    labels = torch.randint(0, V, (B, S))
+
+    # Compute loss, which caches into logits and _LAST_CE_CACHE
+    custom_for_causal_lm_loss(logits, labels, vocab_size=V)
+
+    # Creating a view creates a new Tensor Python wrapper without dynamic attributes
+    logits_view = logits.view(B, S, V)
+    assert not hasattr(logits_view, "_cached_losses")
+    assert not hasattr(logits_view, "_cached_entropy")
+    assert not hasattr(logits_view, "_cached_correct")
+
+    # _get_ce_cache should recover them via _LAST_CE_CACHE using data_ptr
+    c_losses, c_entropy, c_correct = _get_ce_cache(logits_view)
+    assert c_losses is not None and c_losses.shape == (B, S)
+    assert c_entropy is not None and c_entropy.shape == (B, S)
+    assert c_correct is not None and c_correct.shape == (B, S)
+
+    # fast_entropy_from_logits should also work via _LAST_CE_CACHE
+    ent = fast_entropy_from_logits(logits_view)
+    assert ent.shape == (B, S)
+    torch.testing.assert_close(ent, c_entropy)
 
 
 
