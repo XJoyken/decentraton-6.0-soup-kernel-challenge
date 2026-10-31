@@ -9,11 +9,12 @@
 """
 from .swiglu import patch_qwen2_mlp
 from .patch import patch_all, STATS
-
+from .rms_norm import patch_qwen2_rmsnorm
 
 def apply():
     patch_qwen2_mlp()   # пример из шаблона: даёт память, но НЕ считается нашим кернелом
     #patch_all()         # наши кернелы
+    patch_qwen2_rmsnorm()
 
 
 __all__ = ["apply", "STATS"]
