@@ -10,10 +10,10 @@ import triton
 import triton.language as tl
 
 # Оптимальные параметры, найденные через автотюнинг на Kaggle T4:
-# FWD: BLOCK: 512, num_warps: 2, num_stages: 2
+# FWD: BLOCK: 4096, num_warps: 8, num_stages: 2
 # BWD: BLOCK: 4096, num_warps: 8, num_stages: 3
-BLOCK_FWD = 512
-NUM_WARPS_FWD = 2
+BLOCK_FWD = 4096
+NUM_WARPS_FWD = 8
 NUM_STAGES_FWD = 2
 
 BLOCK_BWD = 4096

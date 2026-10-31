@@ -133,3 +133,69 @@ def test_rope_cpu_no_grad_and_empty():
     assert q_emb.shape == q.shape
     assert k_emb.shape == k.shape
 
+
+def test_rope_pair_cpu():
+    from solution.rope import FastRoPEFn
+
+    torch.manual_seed(42)
+    B, H_q, H_k, S, D = 2, 4, 2, 16, 32
+
+    q_ref = torch.randn(B, H_q, S, D, requires_grad=True)
+    k_ref = torch.randn(B, H_k, S, D, requires_grad=True)
+    q_test = q_ref.detach().clone().requires_grad_(True)
+    k_test = k_ref.detach().clone().requires_grad_(True)
+
+    cos = torch.randn(B, 1, S, D)
+    sin = torch.randn(B, 1, S, D)
+
+    ref_q = apply_rope_ref(q_ref, cos.expand(B, H_q, S, D), sin.expand(B, H_q, S, D))
+    ref_k = apply_rope_ref(k_ref, cos.expand(B, H_k, S, D), sin.expand(B, H_k, S, D))
+
+    out_q, out_k = FastRoPEFn.apply(q_test, k_test, cos, sin)
+    torch.testing.assert_close(out_q, ref_q)
+    torch.testing.assert_close(out_k, ref_k)
+
+    grad_q = torch.randn_like(ref_q)
+    grad_k = torch.randn_like(ref_k)
+    (ref_q * grad_q + ref_k * grad_k).sum().backward()
+    (out_q * grad_q + out_k * grad_k).sum().backward()
+    torch.testing.assert_close(q_test.grad, q_ref.grad)
+    torch.testing.assert_close(k_test.grad, k_ref.grad)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_rope_pair_gpu(dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+
+    from solution.rope import FastRoPEFn
+
+    torch.manual_seed(42)
+    B, H_q, H_k, S, D = 2, 12, 2, 128, 128
+
+    q_ref = torch.randn(B, H_q, S, D, device="cuda", dtype=dtype, requires_grad=True)
+    k_ref = torch.randn(B, H_k, S, D, device="cuda", dtype=dtype, requires_grad=True)
+    q_test = q_ref.detach().clone().requires_grad_(True)
+    k_test = k_ref.detach().clone().requires_grad_(True)
+
+    cos = torch.randn(B, 1, S, D, device="cuda", dtype=dtype)
+    sin = torch.randn(B, 1, S, D, device="cuda", dtype=dtype)
+
+    ref_q = apply_rope_ref(q_ref, cos.expand(B, H_q, S, D), sin.expand(B, H_q, S, D))
+    ref_k = apply_rope_ref(k_ref, cos.expand(B, H_k, S, D), sin.expand(B, H_k, S, D))
+
+    out_q, out_k = FastRoPEFn.apply(q_test, k_test, cos, sin)
+
+    tol = 3e-3 if dtype == torch.float16 else 1e-5
+    torch.testing.assert_close(out_q.float(), ref_q.float(), rtol=tol, atol=tol)
+    torch.testing.assert_close(out_k.float(), ref_k.float(), rtol=tol, atol=tol)
+
+    grad_q = torch.randn_like(ref_q)
+    grad_k = torch.randn_like(ref_k)
+
+    (ref_q * grad_q + ref_k * grad_k).sum().backward()
+    (out_q * grad_q + out_k * grad_k).sum().backward()
+
+    torch.testing.assert_close(q_test.grad.float(), q_ref.grad.float(), rtol=tol, atol=tol)
+    torch.testing.assert_close(k_test.grad.float(), k_ref.grad.float(), rtol=tol, atol=tol)
+

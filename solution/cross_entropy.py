@@ -15,7 +15,7 @@ BLOCK_SIZE_FWD = 8192
 NUM_WARPS_FWD = 8
 NUM_STAGES_FWD = 2
 
-BLOCK_SIZE_BWD = 2048
+BLOCK_SIZE_BWD = 4096
 NUM_WARPS_BWD = 8
 NUM_STAGES_BWD = 2
 
@@ -35,7 +35,7 @@ def _cross_entropy_fwd_kernel(
 ):
     row_idx = tl.program_id(0).to(tl.int64)
     logits_ptr += row_idx * stride_logits_n
-    target_idx = tl.load(targets_ptr + row_idx)
+    target_idx = tl.load(targets_ptr + row_idx).to(tl.int64)
 
     # Игнорируемые токены (например, padding index -100)
     valid = (target_idx >= 0) & (target_idx < V)
@@ -43,10 +43,12 @@ def _cross_entropy_fwd_kernel(
         tl.store(loss_ptr + row_idx, 0.0)
         tl.store(lse_ptr + row_idx, 0.0)
     else:
+        # Прямая загрузка логита правильного токена z_{i, y_i}
+        z_target = tl.load(logits_ptr + target_idx).to(tl.float32)
+
         # Аккумуляторы для Online LogSumExp в fp32
         m_row = -float('inf')
         d_row = 0.0
-        z_target = 0.0
 
         # Стриминг по колонкам словаря блоками BLOCK_SIZE
         for col_off in range(0, V, BLOCK_SIZE):
@@ -65,13 +67,9 @@ def _cross_entropy_fwd_kernel(
             d_row = d_row * scale + tl.sum(tl.where(mask, tl.exp(z_chunk - m_new), 0.0), axis=0)
             m_row = m_new
 
-            # Запоминаем логит правильного токена z_{i, y_i}
-            target_mask = cols == target_idx
-            z_target += tl.sum(tl.where(target_mask, z_chunk, 0.0), axis=0)
-
         # Итоговый LogSumExp и Loss
         lse_i = m_row + tl.log(d_row)
-        loss_i = lse_i - z_target
+        loss_i = tl.maximum(0.0, lse_i - z_target)
 
         tl.store(lse_ptr + row_idx, lse_i)
         tl.store(loss_ptr + row_idx, loss_i)
@@ -95,33 +93,30 @@ def _cross_entropy_bwd_kernel(
     row_idx = tl.program_id(0).to(tl.int64)
     logits_ptr += row_idx * stride_logits_n
     dlogits_ptr += row_idx * stride_dlogits_n
-    target_idx = tl.load(targets_ptr + row_idx)
+    target_idx = tl.load(targets_ptr + row_idx).to(tl.int64)
     dloss = tl.load(dloss_ptr + row_idx).to(tl.float32)
 
-    # Для padding токенов градиент нулевой
+    # Буфер dlogits уже занулен (torch.zeros_like), для padding или dloss == 0 выходим сразу
     valid = (target_idx >= 0) & (target_idx < V) & (dloss != 0.0)
     if not valid:
-        for col_off in range(0, V, BLOCK_SIZE):
-            cols = col_off + tl.arange(0, BLOCK_SIZE)
-            mask = cols < V
-            tl.store(dlogits_ptr + cols, 0.0, mask=mask)
-    else:
-        lse_i = tl.load(lse_ptr + row_idx).to(tl.float32)
+        return
 
-        # Стриминг по колонкам для вычисления (Softmax - OneHot) * dloss
-        for col_off in range(0, V, BLOCK_SIZE):
-            cols = col_off + tl.arange(0, BLOCK_SIZE)
-            mask = cols < V
-            z_chunk = tl.load(logits_ptr + cols, mask=mask, other=-float('inf')).to(tl.float32)
+    lse_i = tl.load(lse_ptr + row_idx).to(tl.float32)
 
-            # Softmax(z) = exp(z - LSE)
-            prob = tl.exp(z_chunk - lse_i)
+    # Стриминг по колонкам для вычисления (Softmax - OneHot) * dloss
+    for col_off in range(0, V, BLOCK_SIZE):
+        cols = col_off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < V
+        z_chunk = tl.load(logits_ptr + cols, mask=mask, other=-float('inf')).to(tl.float32)
 
-            # dZ = (Prob - 1(j == target)) * dloss
-            is_target = cols == target_idx
-            dZ = tl.where(is_target, prob - 1.0, prob) * dloss
+        # Softmax(z) = exp(z - LSE)
+        prob = tl.exp(z_chunk - lse_i)
 
-            tl.store(dlogits_ptr + cols, dZ.to(dlogits_ptr.dtype.element_ty), mask=mask)
+        # dZ = (Prob - 1(j == target)) * dloss
+        is_target = cols == target_idx
+        dZ = tl.where(is_target, prob - 1.0, prob) * dloss
+
+        tl.store(dlogits_ptr + cols, dZ.to(dlogits_ptr.dtype.element_ty), mask=mask)
 
 
 # Удобные атрибуты для совместимости
@@ -210,11 +205,14 @@ class FusedCrossEntropyFunction(torch.autograd.Function):
         if N == 0:
             return torch.empty(ctx.orig_logits_shape, dtype=logits.dtype, device=logits.device), None, None
 
+        dlogits = torch.zeros_like(logits)
+        if dloss.numel() == 1 and (dloss == 0).item():
+            return dlogits.view(ctx.orig_logits_shape), None, None
+
         if dloss.numel() == 1:
             dloss_1d = dloss.expand(N).contiguous()
         else:
             dloss_1d = dloss.reshape(-1).contiguous()
-        dlogits = torch.empty_like(logits)
 
         _cross_entropy_bwd_kernel[(N,)](
             dloss_1d,
