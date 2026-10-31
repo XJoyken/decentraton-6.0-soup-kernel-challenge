@@ -1,6 +1,6 @@
 """
 Fused Cross-Entropy forward & backward in Triton.
-Includes both standalone fused_cross_entropy (on full logits) and memory-fused linear_ce.
+Replaces PyTorch cross-entropy and HuggingFace fixed_cross_entropy in Qwen2 training.
 """
 import torch
 import triton
@@ -23,18 +23,6 @@ NUM_STAGES_BWD = 2
 # =====================================================================
 # 1. FORWARD KERNEL (Stream over Vocabulary columns in SRAM)
 # =====================================================================
-# @triton.autotune(
-#     configs=[
-#         triton.Config({'BLOCK_SIZE': 1024}, num_warps=4, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 2048}, num_warps=4, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 2048}, num_warps=8, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 4096}, num_warps=4, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 4096}, num_warps=8, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 8192}, num_warps=8, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 8192}, num_warps=16, num_stages=2),
-#     ],
-#     key=['V'],
-# )
 @triton.jit
 def _cross_entropy_fwd_kernel(
     logits_ptr,      # [N, V] — логиты
@@ -46,7 +34,6 @@ def _cross_entropy_fwd_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     row_idx = tl.program_id(0).to(tl.int64)
-    # Смещаем указатели на текущую строку токена
     logits_ptr += row_idx * stride_logits_n
     target_idx = tl.load(targets_ptr + row_idx)
 
@@ -69,12 +56,13 @@ def _cross_entropy_fwd_kernel(
             # Загружаем блок логитов в fp32
             z_chunk = tl.load(logits_ptr + cols, mask=mask, other=-float('inf')).to(tl.float32)
 
-            # 1. Находим локальный максимум блока
-            m_chunk = tl.max(z_chunk, axis=0)
+            # 1. Находим локальный максимум блока с учетом маски
+            m_chunk = tl.max(tl.where(mask, z_chunk, -float('inf')), axis=0)
             m_new = tl.maximum(m_row, m_chunk)
 
             # 2. Пересчитываем экспоненциальную сумму (Online Rescaling)
-            d_row = d_row * tl.exp(m_row - m_new) + tl.sum(tl.exp(z_chunk - m_new), axis=0)
+            scale = tl.where(m_row == -float('inf'), 0.0, tl.exp(m_row - m_new))
+            d_row = d_row * scale + tl.sum(tl.where(mask, tl.exp(z_chunk - m_new), 0.0), axis=0)
             m_row = m_new
 
             # Запоминаем логит правильного токена z_{i, y_i}
@@ -92,18 +80,6 @@ def _cross_entropy_fwd_kernel(
 # =====================================================================
 # 2. BACKWARD KERNEL
 # =====================================================================
-# @triton.autotune(
-#     configs=[
-#         triton.Config({'BLOCK_SIZE': 1024}, num_warps=4, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 2048}, num_warps=4, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 2048}, num_warps=8, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 4096}, num_warps=4, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 4096}, num_warps=8, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 8192}, num_warps=8, num_stages=2),
-#         triton.Config({'BLOCK_SIZE': 8192}, num_warps=16, num_stages=2),
-#     ],
-#     key=['V'],
-# )
 @triton.jit
 def _cross_entropy_bwd_kernel(
     dloss_ptr,       # [N] — входящий градиент (обычно 1/N или dL)
@@ -148,7 +124,7 @@ def _cross_entropy_bwd_kernel(
             tl.store(dlogits_ptr + cols, dZ.to(dlogits_ptr.dtype.element_ty), mask=mask)
 
 
-# Удобные атрибуты на случай проверки параметров
+# Удобные атрибуты для совместимости
 _cross_entropy_fwd_kernel.best_config = triton.Config({'BLOCK_SIZE': BLOCK_SIZE_FWD}, num_warps=NUM_WARPS_FWD, num_stages=NUM_STAGES_FWD)
 _cross_entropy_bwd_kernel.best_config = triton.Config({'BLOCK_SIZE': BLOCK_SIZE_BWD}, num_warps=NUM_WARPS_BWD, num_stages=NUM_STAGES_BWD)
 
@@ -159,11 +135,34 @@ _cross_entropy_bwd_kernel.best_config = triton.Config({'BLOCK_SIZE': BLOCK_SIZE_
 class FusedCrossEntropyFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, logits: torch.Tensor, targets: torch.Tensor, ignore_index: int = -100):
-        logits = logits.contiguous()
-        targets = targets.contiguous()
-        shape_2d = logits.view(-1, logits.shape[-1])
-        targets_1d = targets.view(-1)
+        ctx.orig_logits_shape = logits.shape
+        ctx.orig_targets_shape = targets.shape
+
+        if not getattr(logits, "is_cuda", False) or not getattr(targets, "is_cuda", False):
+            # CPU fallback via standard PyTorch
+            shape_2d = logits.reshape(-1, logits.shape[-1])
+            targets_1d = targets.reshape(-1)
+            if targets_1d.device != shape_2d.device:
+                targets_1d = targets_1d.to(shape_2d.device)
+            loss = torch.nn.functional.cross_entropy(
+                shape_2d.float(), targets_1d, ignore_index=ignore_index, reduction="none"
+            )
+            ctx.save_for_backward(logits, targets)
+            ctx.is_cuda = False
+            ctx.ignore_index = ignore_index
+            return loss.view_as(targets)
+
+        shape_2d = logits.reshape(-1, logits.shape[-1]).contiguous()
+        targets_1d = targets.reshape(-1).contiguous()
         N, V = shape_2d.shape
+
+        if N == 0:
+            loss = torch.empty(targets.shape, device=logits.device, dtype=torch.float32)
+            ctx.save_for_backward(shape_2d, targets_1d, torch.empty(0, device=logits.device, dtype=torch.float32))
+            ctx.is_cuda = True
+            ctx.ignore_index = ignore_index
+            return loss
+
         loss = torch.empty(N, device=logits.device, dtype=torch.float32)
         lse = torch.empty(N, device=logits.device, dtype=torch.float32)
 
@@ -179,18 +178,42 @@ class FusedCrossEntropyFunction(torch.autograd.Function):
             num_stages=NUM_STAGES_FWD,
         )
         ctx.save_for_backward(shape_2d, targets_1d, lse)
+        ctx.is_cuda = True
         ctx.ignore_index = ignore_index
-        return loss
+        return loss.view_as(targets)
 
     @staticmethod
     def backward(ctx, dloss: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+
+        if not getattr(ctx, "is_cuda", True):
+            # CPU backward via autograd
+            logits, targets = ctx.saved_tensors
+            with torch.enable_grad():
+                l_detach = logits.detach().requires_grad_(True)
+                shape_2d = l_detach.reshape(-1, l_detach.shape[-1])
+                targets_1d = targets.reshape(-1)
+                if targets_1d.device != shape_2d.device:
+                    targets_1d = targets_1d.to(shape_2d.device)
+                loss = torch.nn.functional.cross_entropy(
+                    shape_2d.float(), targets_1d, ignore_index=ctx.ignore_index, reduction="none"
+                ).view_as(targets)
+                dloss_in = dloss.to(loss.device).float()
+                torch.autograd.backward(loss, dloss_in)
+                dlogits = l_detach.grad.to(logits.dtype)
+            return dlogits, None, None
+
         logits, targets, lse = ctx.saved_tensors
         dloss = dloss.contiguous()
         N, V = logits.shape
+        if N == 0:
+            return torch.empty(ctx.orig_logits_shape, dtype=logits.dtype, device=logits.device), None, None
+
         if dloss.numel() == 1:
             dloss_1d = dloss.expand(N).contiguous()
         else:
-            dloss_1d = dloss.view(-1)
+            dloss_1d = dloss.reshape(-1).contiguous()
         dlogits = torch.empty_like(logits)
 
         _cross_entropy_bwd_kernel[(N,)](
@@ -206,7 +229,7 @@ class FusedCrossEntropyFunction(torch.autograd.Function):
             num_warps=NUM_WARPS_BWD,
             num_stages=NUM_STAGES_BWD,
         )
-        return dlogits, None, None
+        return dlogits.view(ctx.orig_logits_shape), None, None
 
 
 def fused_cross_entropy(logits: torch.Tensor, targets: torch.Tensor, ignore_index: int = -100) -> torch.Tensor:
@@ -214,111 +237,10 @@ def fused_cross_entropy(logits: torch.Tensor, targets: torch.Tensor, ignore_inde
 
 
 # =====================================================================
-# 4. FUSED LINEAR + CE (для экономии памяти и совместимости с patch.py)
-# =====================================================================
-IGNORE_INDEX = -100
-CHUNK = 256
-BLOCK = 4096
-NUM_WARPS = 8
-GRAD_SCALE = 256.0
-COMPUTE_DTYPE = torch.float16
-
-
-@triton.jit
-def _ce_stats_kernel(
-    X_ptr,
-    X_stride,
-    Y_ptr,
-    Loss_ptr,
-    Ent_ptr,
-    Hit_ptr,
-    V,
-    IGNORE: tl.constexpr,
-    GRAD_SCALE: tl.constexpr,
-    WRITE_GRAD: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    X_ptr += row.to(tl.int64) * X_stride
-    y = tl.load(Y_ptr + row)
-    valid = y != IGNORE
-    y_safe = tl.where(valid, y, 0)
-    x_y = tl.load(X_ptr + y_safe).to(tl.float32)
-
-    m = float("-inf")
-    d = 0.0
-    best = 0
-    for off in range(0, V, BLOCK):
-        cols = off + tl.arange(0, BLOCK)
-        x = tl.load(X_ptr + cols, mask=cols < V, other=float("-inf")).to(tl.float32)
-        blk_max = tl.max(x, 0)
-        blk_arg = tl.argmax(x, 0) + off
-        best = tl.where(blk_max > m, blk_arg, best)
-        m_new = tl.maximum(m, blk_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), 0)
-        m = m_new
-    lse = m + tl.log(d)
-    tl.store(Loss_ptr + row, tl.where(valid, lse - x_y, 0.0))
-    tl.store(Hit_ptr + row, tl.where(valid & (best == y), 1.0, 0.0))
-
-    scale = tl.where(valid, GRAD_SCALE, 0.0)
-    px = 0.0
-    for off in range(0, V, BLOCK):
-        cols = off + tl.arange(0, BLOCK)
-        cmask = cols < V
-        x = tl.load(X_ptr + cols, mask=cmask, other=float("-inf")).to(tl.float32)
-        p = tl.exp(x - lse)
-        px += tl.sum(tl.where(cmask, p * x, 0.0), 0)
-        if WRITE_GRAD:
-            g = (p - tl.where(cols == y_safe, 1.0, 0.0)) * scale
-            tl.store(X_ptr + cols, g.to(X_ptr.dtype.element_ty), mask=cmask)
-    tl.store(Ent_ptr + row, lse - px)
-
-
-class _LinearCE(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, h, weight, labels):
-        M, D = h.shape
-        V = weight.shape[0]
-        need_grad = ctx.needs_input_grad[0]
-        hc = h.to(COMPUTE_DTYPE).contiguous()
-        Wc = weight if weight.dtype == COMPUTE_DTYPE else weight.to(COMPUTE_DTYPE)
-        dev = h.device
-        loss_rows = torch.empty(M, dtype=torch.float32, device=dev)
-        ent_rows = torch.empty(M, dtype=torch.float32, device=dev)
-        hit_rows = torch.empty(M, dtype=torch.float32, device=dev)
-        grad_h = torch.empty(M, D, dtype=COMPUTE_DTYPE, device=dev) if need_grad else None
-        for s in range(0, M, CHUNK):
-            e = min(s + CHUNK, M)
-            logits = hc[s:e] @ Wc.t()
-            _ce_stats_kernel[(e - s,)](
-                logits, logits.stride(0), labels[s:e], loss_rows[s:e], ent_rows[s:e],
-                hit_rows[s:e], V, IGNORE=IGNORE_INDEX, GRAD_SCALE=GRAD_SCALE,
-                WRITE_GRAD=need_grad, BLOCK=BLOCK, num_warps=NUM_WARPS)
-            if need_grad:
-                torch.mm(logits, Wc, out=grad_h[s:e])
-        ctx.h_dtype = h.dtype
-        if need_grad:
-            ctx.save_for_backward(grad_h)
-        ctx.mark_non_differentiable(loss_rows, ent_rows, hit_rows)
-        return loss_rows.sum(), loss_rows, ent_rows, hit_rows
-
-    @staticmethod
-    def backward(ctx, grad_out, *_):
-        (grad_h,) = ctx.saved_tensors
-        g = grad_h.float() * (grad_out / GRAD_SCALE)
-        return g.to(ctx.h_dtype), None, None
-
-
-def linear_ce(h, weight, labels):
-    return _LinearCE.apply(h, weight, labels.contiguous())
-
-
-# =====================================================================
-# 5. MONKEY-PATCH ДЛЯ CROSS-ENTROPY
+# 4. MONKEY-PATCH ДЛЯ CROSS-ENTROPY
 # =====================================================================
 def patch_qwen2_loss():
-    """Подменяет стандартный CrossEntropyLoss в PyTorch на наш Fused Cross-Entropy в Triton."""
+    """Подменяет CrossEntropyLoss в PyTorch и Transformers на Triton Fused Cross-Entropy."""
     import torch.nn as nn
     import torch.nn.functional as F
 
@@ -326,35 +248,108 @@ def patch_qwen2_loss():
     orig_f_cross_entropy = F.cross_entropy
 
     def custom_ce_forward(self, input: torch.Tensor, target: torch.Tensor):
-        # Безопасный fallback для CPU, весов классов и label_smoothing
-        if not input.is_cuda or self.weight is not None or getattr(self, "label_smoothing", 0.0) != 0.0:
+        if (
+            not isinstance(input, torch.Tensor)
+            or not isinstance(target, torch.Tensor)
+            or not getattr(input, "is_cuda", False)
+            or not getattr(target, "is_cuda", False)
+            or target.is_floating_point()
+            or self.weight is not None
+            or getattr(self, "label_smoothing", 0.0) != 0.0
+            or input.ndim not in (1, 2, 3)
+        ):
             return orig_ce_forward(self, input, target)
 
         ignore_idx = getattr(self, "ignore_index", -100)
         losses = fused_cross_entropy(input, target, ignore_index=ignore_idx)
 
         if self.reduction == "mean":
-            valid_mask = target.view(-1) != ignore_idx
-            return losses.sum() / valid_mask.sum().clamp(min=1)
+            valid_mask = target.reshape(-1) != ignore_idx
+            denom = valid_mask.sum().to(dtype=losses.dtype, device=losses.device).clamp(min=1.0)
+            return losses.sum() / denom
         elif self.reduction == "sum":
             return losses.sum()
-        return losses.view_as(target)
+        return losses
 
     def custom_f_cross_entropy(input, target, weight=None, size_average=None, ignore_index=-100,
-                               reduce=None, reduction="mean", label_smoothing=0.0):
-        if not input.is_cuda or weight is not None or label_smoothing != 0.0:
+                                reduce=None, reduction="mean", label_smoothing=0.0):
+        if (
+            not isinstance(input, torch.Tensor)
+            or not isinstance(target, torch.Tensor)
+            or not getattr(input, "is_cuda", False)
+            or not getattr(target, "is_cuda", False)
+            or target.is_floating_point()
+            or weight is not None
+            or label_smoothing != 0.0
+            or input.ndim not in (1, 2, 3)
+            or (reduction not in ("mean", "sum", "none") and reduction is not None)
+        ):
             return orig_f_cross_entropy(input, target, weight=weight, size_average=size_average,
                                         ignore_index=ignore_index, reduce=reduce,
                                         reduction=reduction, label_smoothing=label_smoothing)
 
         losses = fused_cross_entropy(input, target, ignore_index=ignore_index)
         if reduction == "mean":
-            valid_mask = target.view(-1) != ignore_index
-            return losses.sum() / valid_mask.sum().clamp(min=1)
+            valid_mask = target.reshape(-1) != ignore_index
+            denom = valid_mask.sum().to(dtype=losses.dtype, device=losses.device).clamp(min=1.0)
+            return losses.sum() / denom
         elif reduction == "sum":
             return losses.sum()
-        return losses.view_as(target)
+        return losses
 
+    # 1. Patch torch.nn and torch.nn.functional
     nn.CrossEntropyLoss.forward = custom_ce_forward
     F.cross_entropy = custom_f_cross_entropy
 
+    # 2. Patch transformers.loss.loss_utils (fixed_cross_entropy used by ForCausalLMLoss)
+    try:
+        import transformers.loss.loss_utils as loss_utils
+        orig_fixed_ce = loss_utils.fixed_cross_entropy
+
+        def custom_fixed_cross_entropy(source, target, num_items_in_batch=None, ignore_index=-100, **kwargs):
+            if (
+                not isinstance(source, torch.Tensor)
+                or not isinstance(target, torch.Tensor)
+                or not getattr(source, "is_cuda", False)
+                or not getattr(target, "is_cuda", False)
+                or target.is_floating_point()
+                or source.ndim not in (1, 2, 3)
+            ):
+                return orig_fixed_ce(source, target, num_items_in_batch=num_items_in_batch,
+                                     ignore_index=ignore_index, **kwargs)
+
+            reduction = kwargs.get("reduction", "sum" if num_items_in_batch is not None else "mean")
+            losses = fused_cross_entropy(source, target, ignore_index=ignore_index)
+            if reduction == "sum":
+                loss = losses.sum()
+                if num_items_in_batch is not None:
+                    if torch.is_tensor(num_items_in_batch):
+                        num_items_in_batch = num_items_in_batch.to(loss.device).clamp(min=1)
+                    else:
+                        num_items_in_batch = max(1, num_items_in_batch)
+                    loss = loss / num_items_in_batch
+                return loss
+            elif reduction == "none":
+                return losses
+            else:
+                valid_mask = (target.reshape(-1) != ignore_index)
+                denom = valid_mask.sum().to(dtype=losses.dtype, device=losses.device).clamp(min=1.0)
+                return losses.sum() / denom
+
+        loss_utils.fixed_cross_entropy = custom_fixed_cross_entropy
+        if hasattr(loss_utils, "cross_entropy"):
+            loss_utils.cross_entropy = custom_f_cross_entropy
+    except Exception:
+        pass
+
+    # 3. Patch transformers.models.qwen2.modeling_qwen2
+    try:
+        import transformers.models.qwen2.modeling_qwen2 as qwen2
+        if hasattr(qwen2, "CrossEntropyLoss"):
+            qwen2.CrossEntropyLoss.forward = custom_ce_forward
+        if hasattr(qwen2, "fixed_cross_entropy"):
+            qwen2.fixed_cross_entropy = custom_fixed_cross_entropy
+        if hasattr(qwen2, "cross_entropy"):
+            qwen2.cross_entropy = custom_f_cross_entropy
+    except Exception:
+        pass

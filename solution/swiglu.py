@@ -51,10 +51,24 @@ class SwiGLU(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, gate, up):
+        if not getattr(gate, "is_cuda", False) or not getattr(up, "is_cuda", False):
+            # CPU fallback for testing / CPU environments
+            if getattr(up, "device", None) != gate.device:
+                up = up.to(gate.device)
+            out = torch.nn.functional.silu(gate.float()) * up.float()
+            ctx.save_for_backward(gate, up)
+            ctx.is_cuda = False
+            return out.to(gate.dtype)
+
         gate = gate.contiguous()
         up = up.to(gate.dtype).contiguous()
         out = torch.empty_like(gate)
         n = gate.numel()
+        if n == 0:
+            ctx.save_for_backward(gate, up)
+            ctx.is_cuda = True
+            return out
+
         grid = (triton.cdiv(n, BLOCK_FWD),)
         example_swiglu_fwd_kernel[grid](
             gate, up, out, n,
@@ -63,17 +77,38 @@ class SwiGLU(torch.autograd.Function):
             num_stages=NUM_STAGES_FWD,
         )
         ctx.save_for_backward(gate, up)
+        ctx.is_cuda = True
         return out
 
     @staticmethod
     def backward(ctx, grad):
+        if not ctx.needs_input_grad[0] and not ctx.needs_input_grad[1]:
+            return None, None
+
         gate, up = ctx.saved_tensors
+        if not getattr(ctx, "is_cuda", True) or not getattr(grad, "is_cuda", False):
+            # CPU backward via analytical derivatives matching the Triton kernel
+            gate_f = gate.float()
+            up_f = up.float()
+            grad_f = grad.float()
+            sig = torch.sigmoid(gate_f)
+            dup = (grad_f * gate_f * sig).to(up.dtype) if ctx.needs_input_grad[1] else None
+            dgate = (grad_f * up_f * sig * (1.0 + gate_f * (1.0 - sig))).to(gate.dtype) if ctx.needs_input_grad[0] else None
+            return dgate, dup
+
         grad = grad.to(gate.dtype).contiguous()
-        dgate, dup = torch.empty_like(gate), torch.empty_like(up)
+        dgate = torch.empty_like(gate) if ctx.needs_input_grad[0] else None
+        dup = torch.empty_like(up) if ctx.needs_input_grad[1] else None
         n = gate.numel()
+        if n == 0 or (dgate is None and dup is None):
+            return dgate, dup
+
+        # Kernel computes both in one launch
+        dgate_buf = dgate if dgate is not None else torch.empty_like(gate)
+        dup_buf = dup if dup is not None else torch.empty_like(up)
         grid = (triton.cdiv(n, BLOCK_BWD),)
         example_swiglu_bwd_kernel[grid](
-            grad, gate, up, dgate, dup, n,
+            grad, gate, up, dgate_buf, dup_buf, n,
             BLOCK=BLOCK_BWD,
             num_warps=NUM_WARPS_BWD,
             num_stages=NUM_STAGES_BWD,
@@ -94,7 +129,7 @@ def patch_qwen2_mlp():
 
     def forward(self, x):
         act = getattr(getattr(self, "config", None), "hidden_act", "silu")
-        if act != "silu" or not x.is_cuda:
+        if act != "silu" or not getattr(x, "is_cuda", False):
             return original(self, x)
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 

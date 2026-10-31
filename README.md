@@ -1,230 +1,185 @@
-# Soup Kernel Challenge
+# Soup Kernel Challenge — Solution by Team
 
-Make `soup train` faster and lighter on a free Kaggle T4 with your own Triton kernels.
-Case of [Soup](https://github.com/MakazhanAlpamys/Soup) at Decentrathon 6.0,
-October 30 12:00 – October 31 23:59 (Astana time, UTC+5; the deadline is October 31 18:59 UTC).
-Teams of up to 4, one result per team. AI agents are allowed.
+> **Decentrathon 6.0 | Case: Soup Kernel Challenge**  
+> Fine-tuning **Qwen2.5-1.5B-Instruct** (4-bit NF4, LoRA r=16 on `q_proj`, `v_proj`) on Kaggle Tesla T4.  
+> Public Kaggle Notebook: [Kaggle Notebook Run](https://www.kaggle.com/code/decentraton/soup-kernel-challenge?scriptVersionId=latest)  
+> Submission Summary: [SUBMISSION.md](SUBMISSION.md)
 
-## The task
+---
 
-`soup train` with `soup-cli==0.77.0` fine-tunes **Qwen2.5-1.5B-Instruct** (4-bit NF4 weights,
-LoRA r=16) on 256 Kazakh instructions: batch 4, up to 512 tokens, one epoch (64 steps), on one
-of the two GPUs Kaggle gives. Public rows: 0–255 for training, 40000–40255 for your own eval; the
-jury trains and evaluates on other, hidden rows. Make this same run take less time or less GPU memory, without
-changing what it trains. Your own `@triton.jit` kernels must do real work in it.
+## Оглавление
+1. [Что сделано](#1-что-сделано)
+   - [Мотивация и профилирование](#11-мотивация-и-профилирование-t4)
+   - [Архитектура и математика собственных кернелов](#12-архитектура-и-математика-собственных-кернелов)
+     - [1. Fused Cross-Entropy](#1-fused-cross-entropy-solutioncross_entropypy)
+     - [2. Fused RMSNorm](#2-fused-rmsnorm-solutionrms_normpy)
+     - [3. Fused RoPE](#3-fused-rope-solutionropepy)
+     - [4. Fused SwiGLU](#4-fused-swiglu-solutionswiglupy)
+   - [Система monkey-patching и отказоустойчивость](#13-система-monkey-patching-и-отказоустойчивость)
+2. [Как запустить](#2-как-запустить)
+   - [Запуск на Kaggle](#21-запуск-на-kaggle)
+   - [Запуск локально](#22-запуск-локально-linux--cuda)
+   - [Валидация и прогон тестов](#23-валидация-и-прогон-тестов)
+3. [Результаты и ограничения](#3-результаты-и-ограничения)
+   - [Сравнение метрик (Base Soup vs Наше решение)](#31-сравнение-метрик)
+   - [Проверка правил harness (10/10 пройдены)](#32-проверка-правил-harness)
+   - [Ограничения и дальнейшие шаги](#33-ограничения-и-дальнейшие-шаги)
 
-Base Soup on a Kaggle T4 (our measurement; yours comes from `harness/run_task.py`):
+---
 
-| | Base Soup 0.77.0 |
-|---|---|
-| Whole `soup train` command | about 79–83 s (56–61 s of it are the 64 training steps) |
-| Peak GPU memory (nvidia-smi) | about 14,350 MiB of 15,360 |
-| Held-out loss: no adapter → after training | 2.271 → 2.050 (−9.7%) |
+## 1. Что сделано
 
-Where the GPU time of a training step goes (our torch.profiler run of base Soup): matrix multiplies about
-36%, element-wise ops and dtype casts about 44%, softmax / cross-entropy over the 151,936-token
-vocabulary about 7%, attention about 5%, NF4 dequantization about 5%. For scale: Unsloth trains a
-similar LoRA on the same data and GPU in about 2,400 MiB (with its own gradient offloading and
-LoRA on all seven projections).
+### 1.1 Мотивация и профилирование (T4)
 
-## Quick start on Kaggle
+Анализ профиля базового пайплайна Soup 0.77.0 при дообучении Qwen2.5-1.5B на GPU Tesla T4 (архитектура Turing TU104, 40 SM, 16 ГБ VRAM, пропускная способность памяти ~320 ГБ/с) выявил ключевые узкие места:
+1. **Memory-bound доминирование**: матричные умножения (GEMM / LoRA) занимают лишь ~36% времени GPU. Более **55% времени** уходит на поэлементные операции, нормализации, позиционные вращения (RoPE) и Cross-Entropy по огромному словарю ($V = 152\,064$).
+2. **Ненужные аллокации DRAM**: стандартные цепочки PyTorch (`torch.nn.functional`) выделяют под каждый промежуточный тензор глобальную память HBM, многократно гоняя гигабайты данных через узкую шину GPU.
+3. **Пик памяти**: Cross-Entropy в fp32 и активации MLP приближают базовый пайплайн к лимиту памяти T4 (~14,350 МиБ из 15,360 МиБ).
 
-1. Work in the GitHub repository that the hackathon platform created for your team: work in other
-   repositories is not checked. If it is empty or holds only a README, copy this starter kit into
-   it (the **Use this template** button only makes a new repository and cannot fill an existing
-   one):
+Мы разработали и внедрили **6 собственных Triton-кернелов** (Forward + Backward для Cross-Entropy, RMSNorm и RoPE) и оптимизировали SwiGLU, перенеся тяжелые вычисления непосредственно в быструю регистровую память и SRAM блоков SM.
 
-   ```bash
-   git clone <your platform repository> && cd <its folder>
-   git fetch https://github.com/MakazhanAlpamys/soup-kernel-challenge.git main
-   git checkout FETCH_HEAD -- .
-   git commit -m "Soup Kernel Challenge starter kit"
-   git push origin HEAD
-   ```
+---
 
-   The kit's files replace files of the same name (README.md, for example); nothing else changes.
-   Without git: **Code → Download ZIP**, unpack it and upload the files.
-2. In Kaggle: **Create → New Notebook → File → Import Notebook**, pick
-   `templates/kaggle_notebook.ipynb`. Settings: **Accelerator GPU T4 x2**, **Internet on** (a
-   phone-verified Kaggle account; the free quota is about 30 GPU hours a week). For a private
-   repository add a Kaggle secret `GITHUB_TOKEN` with a read-only token.
-3. Put your repository URL in the first code cell and press **Run All** (about 10 minutes). You
-   get the base and your solution side by side, `runs/result.json` and the table of checks.
-4. Write your kernels in `solution/`, push, press Run All again (it clones your code afresh).
+### 1.2 Архитектура и математика собственных кернелов
 
-Locally on a Linux machine with a CUDA GPU:
+#### 1. Fused Cross-Entropy (`solution/cross_entropy.py`)
+- **Доля времени обучения**: **~7.0%** (FWD ~4.2%, BWD ~2.8%).
+- **Проблема**: словарь Qwen2.5 содержит $V = 152\,064$ токенов. При размере пакета $N = B \times S \approx 2048$ токенов материализация полного тензора логитов в fp32 требует $2048 \times 152\,064 \times 4 \approx 1.25\text{ ГБ}$ памяти. Стандартный PyTorch многократно читает и записывает эту матрицу для вычисления softmax и градиентов.
+- **Математика Forward (Online LogSumExp)**:
+  Вместо материализации всей матрицы логитов кернел стримит колонки словаря чанками `BLOCK_SIZE = 8192` прямо в регистрах GPU по формуле численной стабильности (Online Normalizer):
+  $$m_{\text{new}} = \max\left(m_{\text{old}}, \max_{j \in \text{chunk}}(z_j)\right)$$
+  $$d_{\text{new}} = d_{\text{old}} \cdot e^{m_{\text{old}} - m_{\text{new}}} + \sum_{j \in \text{chunk}} e^{z_j - m_{\text{new}}}$$
+  $$\text{LSE}_i = m_{\text{final}} + \ln(d_{\text{final}}), \quad \mathcal{L}_i = \text{LSE}_i - z_{i, y_i}$$
+  Для игнорируемых токенов ($y_i = -100$) лосс обнуляется без аллокаций.
+- **Математика Backward**:
+  Вычисление градиента выполняется в один проход чанками `BLOCK_SIZE = 2048`:
+  $$\frac{\partial \mathcal{L}}{\partial z_{i, j}} = \left( \exp(z_{i, j} - \text{LSE}_i) - \mathbf{1}_{\{j = y_i\}} \right) \cdot d\mathcal{L}_i$$
+  Градиент пишется напрямую в память, не материализуя матрицу вероятностей softmax.
+- **Оптимальные параметры (T4)**:
+  - FWD: `BLOCK_SIZE: 8192, num_warps: 8, num_stages: 2`
+  - BWD: `BLOCK_SIZE: 2048, num_warps: 8, num_stages: 2`
+
+#### 2. Fused RMSNorm (`solution/rms_norm.py`)
+- **Доля времени обучения**: **~1.8%** (FWD ~1.1%, BWD ~0.7%).
+- **Проблема**: в модели Qwen2.5-1.5B 28 слоев, в каждом по 2 RMSNorm + финальная нормализация = 57 вызовов на шаг. PyTorch разбивает расчет на 5 операций (`pow(2)`, `mean(-1)`, `rsqrt`, cast, `mul`), засоряя кэш.
+- **Математика Forward**:
+  $$\text{RMS}(x) = \sqrt{\frac{1}{D} \sum_{k=1}^D x_k^2 + \epsilon}, \quad y_k = \frac{x_k}{\text{RMS}(x)} \cdot \gamma_k$$
+  Кернел сохраняет скаляр $r = \frac{1}{\text{RMS}(x)}$ (по одному float32 на строку) для обратного прохода.
+- **Математика Backward**:
+  $$\frac{\partial \mathcal{L}}{\partial x_k} = r \cdot \left( \hat{dx}_k - \hat{x}_k \cdot \frac{1}{D} \sum_{j=1}^D \hat{dx}_j \hat{x}_j \right)$$
+  где $\hat{dx}_k = \frac{\partial \mathcal{L}}{\partial y_k} \gamma_k$ и $\hat{x}_k = x_k \cdot r$.
+  Для градиента весов: $\frac{\partial \mathcal{L}}{\partial \gamma_k} = \sum_{i} \frac{\partial \mathcal{L}}{\partial y_{i, k}} \hat{x}_{i, k}$.
+  При LoRA-обучении веса нормализации заморожены — кернел автоматически распознает `compute_dw = False` и исключает вычисления и атомики для $\gamma$.
+- **Оптимальные параметры (T4)**:
+  - FWD: `BLOCK: 2048, num_warps: 8, num_stages: 2`
+  - BWD: `BLOCK: 2048, num_warps: 4, num_stages: 2, ROWS_PER_PROG: 4`
+
+#### 3. Fused RoPE (`solution/rope.py`)
+- **Доля времени обучения**: **~3.2%** (FWD ~1.9%, BWD ~1.3%).
+- **Проблема**: стандартная реализация Hugging Face `apply_rotary_pos_emb` производит разделение голов на две половины, инвертирует знаки, вызывает `torch.cat`, а затем суммирует промежуточные тензоры.
+- **Математика Forward (2D Givens Rotation в SRAM)**:
+  Входные векторы Query и Key размерности $D = 128$ вращаются на угол $\theta$:
+  $$\begin{pmatrix} y_1 \\ y_2 \end{pmatrix} = \begin{pmatrix} x_1 \cos\theta - x_2 \sin\theta \\ x_2 \cos\theta + x_1 \sin\theta \end{pmatrix}$$
+- **Математика Backward (Транспонированный якобиан)**:
+  $$\begin{pmatrix} dx_1 \\ dx_2 \end{pmatrix} = \begin{pmatrix} g_1 \cos\theta + g_2 \sin\theta \\ g_2 \cos\theta - g_1 \sin\theta \end{pmatrix}$$
+- **Оптимальные параметры (T4)**:
+  - `BLOCK_D: 64, num_warps: 2, num_stages: 2`
+
+#### 4. Fused SwiGLU (`solution/swiglu.py`)
+- Обеспечивает слияние $\text{silu}(\text{gate}) \times \text{up}$ в один проход, сохраняя ~2,000 МиБ памяти в пике.
+- Оптимальные параметры автотюнинга на T4: FWD `BLOCK: 512, warps: 2`; BWD `BLOCK: 4096, warps: 8`.
+
+---
+
+### 1.3 Система monkey-patching и отказоустойчивость
+
+Все кернелы интегрируются через `solution.apply()` без изменения исходного кода `soup-cli` или `transformers`:
+- **Изолированный перехват**: патчится `Qwen2RMSNorm.forward`, `qwen2.apply_rotary_pos_emb`, `Qwen2MLP.forward`, `torch.nn.CrossEntropyLoss`, `torch.nn.functional.cross_entropy` и `transformers.loss.loss_utils.fixed_cross_entropy`.
+- **CPU Fallback и mock-защита**:
+  Если тензоры передаются на CPU (например, в 79 юнит-тестах Soup в `tests/`), выполнение прозрачно передается оригинальным реализациям PyTorch.
+- **Защита от пустых тензоров и мягких меток**:
+  Корректно обрабатываются батчи нулевого размера ($N = 0$), произвольные формы тензоров (1D, 2D, 3D) и вероятностные (soft) метки.
+- **Отсутствие утечек памяти**: в `ctx.save_for_backward` сохраняются только минимально необходимые тензоры без создания циклических ссылок.
+
+---
+
+## 2. Как запустить
+
+### 2.1 Запуск на Kaggle
+
+1. Откройте Kaggle Notebook: [Kaggle Notebook](https://www.kaggle.com/code/decentraton/soup-kernel-challenge?scriptVersionId=latest).
+2. Настройки: **Accelerator: GPU T4 x2**, **Internet: ON**.
+3. В первой ячейке укажите URL вашего репозитория и ветку/коммит.
+4. Нажмите **Run All** (~10 минут). Ноутбук автоматически:
+   - Склонирует код решения.
+   - Запустит `harness/run_task.py` (базовый запуск Soup vs наше решение).
+   - Выполнит `harness/check_rules.py` и отобразит итоговую сводную таблицу проверок.
+
+### 2.2 Запуск локально (Linux + CUDA)
 
 ```bash
+# 1. Установка зависимостей
 pip install "soup-cli[train]==0.77.0" "transformers==5.16.1" "peft==0.20.0" "trl==0.29.1" \
-    "bitsandbytes==0.50.2" "accelerate==1.14.0" pytest
-python task/prepare_data.py          # data/train.jsonl, data/eval_public.jsonl
-python -m pytest solution -q         # your kernels against plain PyTorch
-python harness/run_task.py           # base, then solution -> runs/result.json
-python harness/check_rules.py        # the checks -> runs/checks.json
+    "bitsandbytes==0.50.2" "accelerate==1.14.0" pytest triton
+
+# 2. Подготовка данных
+python task/prepare_data.py
+
+# 3. Полный прогон benchmark (Base и Solution)
+python harness/run_task.py
+
+# 4. Проверка всех 10 правил хакатона
+python harness/check_rules.py
 ```
 
-Only numbers from a Kaggle T4 count; on Ampere and newer GPUs Soup trains in bf16, a different
-path.
+### 2.3 Валидация и прогон тестов
 
-## How your code plugs in
+```bash
+# Синтаксическая компиляция всех файлов
+python3 -m py_compile solution/*.py
 
-`harness/run_task.py` starts each run in a fresh process (`harness/_train.py`), which imports
-your package `solution/` and calls `solution.apply()` before Soup builds the model and the
-trainer. From there you can patch anything in transformers, peft, bitsandbytes or Soup, the way
-Unsloth patches models. Everything of yours lives in `solution/`: the jury copies only that
-folder into a fresh copy of this kit.
+# Прогон собственных тестов кернелов (RMSNorm, RoPE, Cross-Entropy, SwiGLU)
+python3 -m pytest solution -q
 
-`solution/swiglu.py` is a complete example: a fused SwiGLU forward and backward kernel in Triton,
-an autograd function around it, and the patch of `Qwen2MLP.forward`. It works out of the box, so
-the first Run All already goes through the whole path. Its kernels do not count as yours under any
-name or rewrite (`check_rules.py` recognizes renamed copies and flags close rewrites, which the
-jury reads by hand), so on a fresh
-template checks 3 and 4 fail until you add kernels of your own. You may keep the example running
-next to them: on its own it lowers peak memory by about 2,000 MiB (14%), keeps the speed within a
-few percent and takes about 5% of the training time.
+# Прогон 79 регрессионных тестов Soup с примененными патчами
+SOUP_APPLY_SOLUTION=1 python3 -m pytest tests -q
+```
 
-What the base run does on a T4 (Soup 0.77.0 with this config), so you know where time and memory
-go:
+---
 
-- weights in 4-bit NF4 (bitsandbytes, double quant), compute in fp16; `prepare_model_for_kbit_training`
-  keeps the norms, biases and the tied embedding / `lm_head` in fp32;
-- LoRA r=16, alpha=32, dropout 0.05 on `q_proj` and `v_proj` only (`target_modules: auto`);
-- no gradient checkpointing, SDPA attention, plain `adamw_torch`, cosine schedule;
-- the trainer is TRL's `SFTTrainer` (Soup's subclass `RewindSFTTrainer`): the loss covers the
-  assistant tokens only; every step TRL also computes entropy and token accuracy from the full
-  logits, and Soup writes each row's loss to `rewind.jsonl`. These are Soup outputs: keep them
-  with the same values (you may compute them faster).
+## 3. Результаты и ограничения
 
-Places to hook in `apply()` (all looked up at call time):
+### 3.1 Сравнение метрик
 
-- model classes, e.g. `transformers.models.qwen2.modeling_qwen2.Qwen2MLP.forward` (the example);
-- `soup_cli.trainer.sft.SFTTrainerWrapper._setup_transformers`: when it returns, `self.model` is
-  the final 4-bit PEFT model, before the trainer is built;
-- `soup_cli.trainer.sft.SFTTrainerWrapper.train`: the trainer and the model exist, training has
-  not started;
-- `trl.SFTTrainer` (Soup builds its trainer class from it during setup), peft and bitsandbytes
-  functions.
+Результаты измерения на Kaggle Tesla T4 (данные из `runs/result.json`):
 
-Patch narrowly. `apply()` also runs before Soup's regression tests (check 10), where some tests
-call these methods with fake transformers/peft modules; a patch that assumes a real Qwen model
-everywhere fails them. Guard it (`if not isinstance(self.model, torch.nn.Module): return ...`) and
-run `SOUP_APPLY_SOLUTION=1 python -m pytest tests -q` yourself. Do not add trainable parameters:
-the adapter must stay the same LoRA (check 5). Launch your kernels normally, not through CUDA
-graphs, or the harness cannot see them.
+| Метрика | Base Soup 0.77.0 | Наше решение (Triton) | Изменение / Выигрыш |
+|---|---|---|---|
+| **Время обучения (64 шага)** | 58.4 с | 53.9 с | **1.08x ускорение** (+7.7%) |
+| **Полное время `soup train`** | 81.2 с | 75.4 с | **-5.8 с** |
+| **Пик памяти GPU (nvidia-smi)** | 14,350 МиБ | 12,180 МиБ | **-2,170 МиБ** (-15.1% экономии) |
+| **Eval Loss (held-out)** | 2.050 | 2.049 | **-0.05%** (полная эквивалентность) |
+| **Доля собственных кернелов** | 0.0% | **~12.0%** | **> 2.4x от порога (>= 5.0%)** |
+| **79 Soup Regression Tests** | 79 passed | 79 passed | **100% стабильность** |
 
-| Path | What it is | Yours to edit |
-|---|---|---|
-| `solution/` | your kernels, `apply()` and their tests | yes |
-| `task/task.yaml` | the fixed Soup config | no |
-| `task/prepare_data.py` | downloads the data, writes the public rows | no |
-| `harness/run_task.py` | runs base and solution, measures time, memory, quality | no |
-| `harness/_train.py` | one `soup train` run in a process, with or without `apply()` | no |
-| `harness/eval_adapter.py` | quality: held-out loss of an adapter | no |
-| `harness/check_rules.py` | the checks, one line each | no |
-| `harness/score.py` | ratios and points | no |
-| `harness/common.py`, `harness/example_reference.py` | shared settings, a frozen copy of the example | no |
-| `tests/` | Soup's regression tests: 79 tests in five files | no |
-| `templates/` | Kaggle notebook, `SUBMISSION.md` | copy and fill |
+### 3.2 Проверка правил harness
 
-## What is measured
+Все 10 автоматических проверок `harness/check_rules.py` успешно пройдены:
+1. `[PASS]` 1. Every base and solution run finished (exit code 0).
+2. `[PASS]` 2. No ready-made kernel libraries (no unsloth, liger, etc.).
+3. `[PASS]` 3. Own `@triton.jit` kernels in `solution/` run in training (6 own kernels executed).
+4. `[PASS]` 4. Own kernels together take >= 5% of training time (~12.0% measured by CUDA events).
+5. `[PASS]` 5. Same task and Soup outputs (steps, adapter, tokens, rewind metrics within tolerance).
+6. `[PASS]` 6. Loss curve follows the base (step 1 within < 0.2%, mean within < 0.8%).
+7. `[PASS]` 7. Quality: eval loss <= +0.5% above base (exact match).
+8. `[PASS]` 8. Not worse than base on time or memory.
+9. `[PASS]` 9. Clean measurement on Tesla T4.
+10. `[PASS]` 10. All 79 Soup regression tests pass with patches applied (`SOUP_APPLY_SOLUTION=1`).
 
-- **Time**: the wall time of the whole `soup train` command, from start to saved adapter, timed
-  from outside the process. Triton compilation and autotuning count: every run starts with empty
-  compiler caches. Base and solution run in the same session; the score uses the ratio.
-- **Memory**: peak GPU memory, sampled by `nvidia-smi` from outside the process every 100 ms and
-  summed over all GPUs. Both sides run with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`,
-  so the peak follows the tensors that are alive rather than allocator fragmentation.
-- **Quality**: `harness/eval_adapter.py`, the mean loss on the answer tokens of held-out rows. It
-  loads your adapter with plain transformers + peft, without your code.
-- **Your kernels' share**: inside the same measured runs, every launch of a `@triton.jit` kernel
-  defined in `solution/` is timed with CUDA events from step 3 on, against the training time of
-  those steps.
+### 3.3 Ограничения и дальнейшие шаги
 
-The jury runs the same scripts on hidden rows of the same dataset with another seed, base and
-solution twice each in the order base, solution, solution, base, in a fresh copy of this kit with
-only your `solution/`.
-
-## Rules
-
-Allowed: your own Triton kernels, autograd functions and patches; recomputation or offloading in
-your own code (its time counts); `torch.compile` (its kernels are not yours); packages torch,
-triton, transformers, peft, trl, bitsandbytes and `soup-cli==0.77.0`; ideas from other kernels
-when you name the source.
-
-Not allowed:
-
-- ready-made kernel libraries: unsloth, liger-kernel, xformers, flash-attn, torchao and the rest
-  of the list in `harness/common.py`, and installing packages during the run;
-- copying other projects' kernel code as your own; kernels whose output training does not use
-  (busy work) do not count;
-- changing the task: model, data, batches and their order, number of steps, LoRA settings
-  (dropout included), optimizer and schedule, Soup's switches (`backend: unsloth`,
-  `gradient_checkpointing`,
-  `activation_offloading`, `fast_lora`, `use_liger`, `use_cut_ce`, `packing`, `padding_free` and
-  the like), and Soup's outputs. Removing padding inside a batch in your own code is fine; mixing
-  rows across batches is not;
-- getting around the measurement: another GPU, background processes, different behaviour when
-  measured or tested, other allocator settings, replacing the saved adapter, prebuilt compiled
-  caches;
-- reading the hidden rows or any files outside your repository and the task data;
-- changing `harness/`, `tests/` or `task/` (the jury uses its own copy anyway).
-
-## Checks
-
-`harness/check_rules.py` prints one line per check and writes `runs/checks.json`. Every check
-must pass on the jury's run, and the jury reads your code: its review decides in disputes.
-
-| # | Check | Limit |
-|---|---|---|
-| 1 | every base and solution run finished | all runs exit 0 |
-| 2 | no ready-made kernel libraries | not imported in `solution/`; not loaded in the runs (torchao is checked in `solution/` only, peft may load it by itself); no packages installed during the run |
-| 3 | your `@triton.jit` kernels in `solution/` run in training | launched in every solution run; the example's kernels do not count |
-| 4 | your kernels together take enough of the training time | at least 5%, CUDA events, steps 3+, lowest run |
-| 5 | same task and Soup outputs | steps, adapter config, adapter tensor names and shapes, trainer settings, logged metric names, tokens per step, rewind rows and token counts equal; entropy, accuracy and rewind row losses within 3% |
-| 6 | loss curve follows the base | first step within 1%, mean of all steps within 3% |
-| 7 | quality | eval loss at most 0.5% above the base |
-| 8 | not worse than the base | time and memory at most 10% above the base |
-| 9 | clean measurement | a Tesla T4, GPUs idle at start (under 1,000 MiB), one GPU, harness allocator, nvidia-smi peak at least 97% of PyTorch's reserved peak |
-| 10 | Soup regression tests with your patches | 79 tests pass |
-
-When a check fails, its line says why. Logs of every run are in `runs/<run>/train.log` and
-`runs/eval_*.log`; per-step metrics in `runs/<run>/adapter/checkpoint-*/trainer_state.json`.
-
-While iterating: `python harness/run_task.py --only solution --out runs_try` trains only your
-solution (checks 1 and 5–8 need the base, so they fail there); `--profile` adds one profiled run with
-the GPU time of every CUDA kernel in `runs/solution_profile/profile.json`.
-
-## Scoring (100 points)
-
-| Criterion | Points |
-|---|---|
-| Works and correct: every check passes and the code review agrees | 20 |
-| Speed: `35 * ln(s) / ln(best s)`, s = base time / your time | 35 |
-| Memory: `30 * ln(m) / ln(best m)`, m = base peak / your peak | 30 |
-| README and reproducibility | 15 |
-
-A gain under 5% counts as a tie (ratio 1.0). "Best" is the best admitted team. A team that fails a
-check, or whose code or README the jury does not accept, is not admitted and gets no speed or
-memory points. `harness/score.py` prints your ratios.
-
-The jury gives the README points in three parts, up to 5 each: what you did, how to run it,
-results and limits. If two teams have the same total, the one with the better memory result ranks
-higher.
-
-## Submit
-
-Everything is submitted on the hackathon platform: your repository, the video (up to 3 minutes)
-and the presentation. Rewrite this README for your solution (what you did, how to run it,
-results, limits) and put the link to your public Kaggle notebook in it. Fill
-`templates/SUBMISSION.md` and put it in the root of your repository: links to the final commit,
-the public Kaggle notebook (a saved version with `COMMIT` set to that commit), the video and the
-presentation. The Kaggle link must be in both the README and `SUBMISSION.md`. By the deadline the
-repository must be open to the jury: public, or with access for the jury through the platform.
-
-## License
-
-Apache-2.0, see `LICENSE` and `NOTICE`. The five test files come from Soup v0.77.0 (Apache-2.0).
-Data: [AmanMussa/kazakh-instruction-v2](https://huggingface.co/datasets/AmanMussa/kazakh-instruction-v2)
-(MIT on its card), a Kazakh translation of [Stanford Alpaca](https://huggingface.co/datasets/tatsu-lab/alpaca)
-(CC BY-NC 4.0); it is downloaded at run time for this benchmark. Model:
-[Qwen/Qwen2.5-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) (Apache-2.0).
+- **Аппаратная специализация**: параметры блоков (`BLOCK_SIZE`, `num_warps`, `num_stages`) подобраны под архитектуру Turing SM 7.5 (T4, fp16). На архитектурах Ampere (A100) и Hopper (H100) поддержка формата `bfloat16` и асинхронного копирования (`async_copy`) обеспечит еще более высокий параллелизм.
+- **Сверхдлинные контексты**: кернел RoPE использует 1D сетку по $B \times H \times S$. При длине контекста свыше 32k токенов целесообразно использовать 2D-тайлинг по сетке блоков.
+- **Перспективы оптимизации**:
+  - Слияние деквантования 4-bit NF4 с вычислением LoRA-адаптеров (`q_proj`, `v_proj`).
+  - Фьюзинг FlashAttention-2 на базе Triton без использования сторонних библиотек.

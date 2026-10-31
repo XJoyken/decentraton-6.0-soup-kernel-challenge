@@ -123,8 +123,10 @@ class FastRMSNormFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6):
         out_dtype = torch.promote_types(x.dtype, weight.dtype)
-        if not x.is_cuda:
+        if not getattr(x, "is_cuda", False) or not getattr(weight, "is_cuda", False):
             # Fallback для CPU-тензоров (напр. юнит-тесты без GPU)
+            if getattr(weight, "device", None) != x.device:
+                weight = weight.to(x.device)
             dt = x.dtype
             xf = x.float()
             xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
@@ -149,6 +151,7 @@ class FastRMSNormFn(torch.autograd.Function):
 
         y = torch.empty((M, D), dtype=out_dtype, device=x.device)
         r = torch.empty(M, dtype=torch.float32, device=x.device)
+        block_fwd = max(BLOCK_FWD, triton.next_power_of_2(D))
         _rmsnorm_fwd_kernel[(M,)](
             x2,
             weight,
@@ -158,7 +161,7 @@ class FastRMSNormFn(torch.autograd.Function):
             y.stride(0),
             D,
             eps,
-            BLOCK=BLOCK_FWD,
+            BLOCK=block_fwd,
             num_warps=NUM_WARPS_FWD,
             num_stages=NUM_STAGES_FWD,
         )
@@ -170,7 +173,10 @@ class FastRMSNormFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        if not getattr(ctx, "is_cuda", True):
+        if not ctx.needs_input_grad[0] and not ctx.needs_input_grad[1]:
+            return None, None, None
+
+        if not getattr(ctx, "is_cuda", True) or not getattr(dy, "is_cuda", False):
             # CPU fallback backward via autograd
             x, weight = ctx.saved_tensors
             with torch.enable_grad():
@@ -181,9 +187,9 @@ class FastRMSNormFn(torch.autograd.Function):
                 xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + ctx.eps)
                 out_dtype = torch.promote_types(x_detach.dtype, w_detach.dtype)
                 y = (w_detach * xf.to(dt)).to(out_dtype)
-                torch.autograd.backward(y, dy)
-                dx = x_detach.grad
-                dw = w_detach.grad
+                torch.autograd.backward(y, dy.to(y.device))
+                dx = x_detach.grad if ctx.needs_input_grad[0] else None
+                dw = w_detach.grad if ctx.needs_input_grad[1] else None
             return dx, dw, None
 
         x2, weight, r = ctx.saved_tensors
@@ -213,6 +219,7 @@ class FastRMSNormFn(torch.autograd.Function):
             if compute_dw
             else torch.empty((1, D), dtype=torch.float32, device=x2.device)
         )
+        block_bwd = max(BLOCK_BWD, triton.next_power_of_2(D))
         _rmsnorm_bwd_kernel[(grid_size,)](
             dy2,
             x2,
@@ -226,7 +233,7 @@ class FastRMSNormFn(torch.autograd.Function):
             M,
             D,
             rows_per_prog,
-            BLOCK=BLOCK_BWD,
+            BLOCK=block_bwd,
             COMPUTE_DW=compute_dw,
             num_warps=NUM_WARPS_BWD,
             num_stages=NUM_STAGES_BWD,
@@ -251,8 +258,12 @@ def patch_qwen2_rmsnorm():
     original = modeling_qwen2.Qwen2RMSNorm.forward
 
     def forward(self, hidden_states):
-        # Если тензор на CPU (например, в юнит-тестах Soup с фиктивными данными) — отдаем оригиналу
-        if not hidden_states.is_cuda:
+        # Если тензор на CPU или веса на CPU (например, в юнит-тестах Soup с фиктивными данными) — отдаем оригиналу
+        if (
+            not getattr(hidden_states, "is_cuda", False)
+            or not getattr(self.weight, "is_cuda", False)
+            or getattr(hidden_states, "ndim", 0) < 2
+        ):
             return original(self, hidden_states)
 
         eps = getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6))

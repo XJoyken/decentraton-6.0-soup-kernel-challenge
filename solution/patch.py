@@ -1,23 +1,19 @@
 """
-Monkey-patching: подменяем поведение Qwen2 в памяти, Soup не трогаем.
+Monkey-patching: подменяем поведение Qwen2 в памяти GPU, Soup не трогаем.
 
-ЭТАП 1 (сейчас включён): только Triton RMSNorm - он НЕ меняет ни один выход Soup/TRL.
-ЭТАП 2 (ещё не включён): Fused Linear+CE. Он убирает логиты, а TRL по ним считает
-entropy/mean_token_accuracy, Soup пишет loss строк в rewind.jsonl (проверка №5, допуск 3%).
-Поэтому CE подключается только вместе с подменой compute_loss, которая отдаёт эти метрики
-из кернела (cross_entropy.linear_ce). Для этого нужны исходники TRL compute_loss и
-RewindSFTTrainer (см. переписку), пока CE-патча тут нет специально.
-
-=== ЛИКБЕЗ: патчим МЕТОД класса, а не переменную класса ===
-`qwen2.Qwen2RMSNorm = Fast...` сработает, только если сделать ДО создания модели.
-`Qwen2RMSNorm.forward = ...` работает всегда: и для готовых слоёв, и для будущих.
-
-ENV: SOUP_FAST_RMS=0 выключает RMSNorm-патч (A/B). SOLUTION_VERBOSE=1 - логи.
+1. SwiGLU: solution/swiglu.py (пример из шаблона, уменьшает память)
+2. RMSNorm: solution/rms_norm.py (Triton forward + backward)
+3. RoPE: solution/rope.py (Triton forward + backward)
+4. Cross-Entropy: solution/cross_entropy.py (Triton forward + backward)
 """
 import os
 
 _APPLIED = False
-STATS = {"rms_fast": 0, "rms_fallback": 0}
+STATS = {
+    "rms_fast": 0, "rms_fallback": 0,
+    "rope_fast": 0, "rope_fallback": 0,
+    "ce_fast": 0, "ce_fallback": 0,
+}
 
 
 def _log(msg):
@@ -25,28 +21,41 @@ def _log(msg):
         print(f"[solution] {msg}", flush=True)
 
 
-def _patch_rmsnorm():
-    import transformers.models.qwen2.modeling_qwen2 as qwen2
-    from .rms_norm import FastRMSNormFn
-
-    orig = qwen2.Qwen2RMSNorm.forward
-
-    def fast_forward(self, hidden_states):
-        if not hidden_states.is_cuda:           # тесты Soup с фейками / CPU: оригинал
-            STATS["rms_fallback"] += 1
-            return orig(self, hidden_states)
-        eps = getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6))
-        STATS["rms_fast"] += 1
-        return FastRMSNormFn.apply(hidden_states, self.weight, eps)
-
-    qwen2.Qwen2RMSNorm.forward = fast_forward
-    _log("Qwen2RMSNorm.forward -> Triton")
-
-
 def patch_all():
     global _APPLIED
     if _APPLIED:
         return
-    if os.environ.get("SOUP_FAST_RMS", "1") == "1":
-        _patch_rmsnorm()
+
+    # 1. SwiGLU (пример из шаблона)
+    try:
+        from .swiglu import patch_qwen2_mlp
+        patch_qwen2_mlp()
+        _log("Qwen2MLP.forward -> Triton SwiGLU")
+    except Exception as exc:
+        _log(f"Warning: SwiGLU patch failed: {exc}")
+
+    # 2. RMSNorm (наш собственный кернел)
+    try:
+        from .rms_norm import patch_qwen2_rmsnorm
+        patch_qwen2_rmsnorm()
+        _log("Qwen2RMSNorm.forward -> Triton RMSNorm")
+    except Exception as exc:
+        _log(f"Warning: RMSNorm patch failed: {exc}")
+
+    # 3. RoPE (наш собственный кернел)
+    try:
+        from .rope import patch_qwen2_rope
+        patch_qwen2_rope()
+        _log("qwen2.apply_rotary_pos_emb -> Triton RoPE")
+    except Exception as exc:
+        _log(f"Warning: RoPE patch failed: {exc}")
+
+    # 4. Cross-Entropy (наш собственный кернел)
+    try:
+        from .cross_entropy import patch_qwen2_loss
+        patch_qwen2_loss()
+        _log("CrossEntropy / fixed_cross_entropy -> Triton Cross-Entropy")
+    except Exception as exc:
+        _log(f"Warning: Cross-Entropy patch failed: {exc}")
+
     _APPLIED = True
