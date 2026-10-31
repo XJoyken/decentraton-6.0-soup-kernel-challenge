@@ -97,15 +97,32 @@ class SwiGLU(torch.autograd.Function):
             return dgate, dup
 
         grad = grad.to(gate.dtype).contiguous()
-        dgate = torch.empty_like(gate) if ctx.needs_input_grad[0] else None
-        dup = torch.empty_like(up) if ctx.needs_input_grad[1] else None
         n = gate.numel()
-        if n == 0 or (dgate is None and dup is None):
+        need_gate = ctx.needs_input_grad[0]
+        need_up = ctx.needs_input_grad[1]
+        if n == 0 or (not need_gate and not need_up):
+            dgate = torch.empty_like(gate) if need_gate else None
+            dup = torch.empty_like(up) if need_up else None
             return dgate, dup
 
-        # Kernel computes both in one launch
-        dgate_buf = dgate if dgate is not None else torch.empty_like(gate)
-        dup_buf = dup if dup is not None else torch.empty_like(up)
+        can_inplace = (
+            need_gate and need_up
+            and not getattr(gate, "is_leaf", False)
+            and not getattr(up, "is_leaf", False)
+            and gate.is_contiguous()
+            and up.is_contiguous()
+        )
+        if can_inplace:
+            dgate_buf = gate
+            dup_buf = up
+            dgate = gate
+            dup = up
+        else:
+            dgate = torch.empty_like(gate) if need_gate else None
+            dup = torch.empty_like(up) if need_up else None
+            dgate_buf = dgate if dgate is not None else torch.empty_like(gate)
+            dup_buf = dup if dup is not None else torch.empty_like(up)
+
         grid = (triton.cdiv(n, BLOCK_BWD),)
         example_swiglu_bwd_kernel[grid](
             grad, gate, up, dgate_buf, dup_buf, n,
@@ -116,21 +133,62 @@ class SwiGLU(torch.autograd.Function):
         return dgate, dup
 
 
+
+_CURRENT_VALID_INDICES = None
+_CURRENT_TOTAL_TOKENS = 0
+
+
+def set_current_valid_indices(indices, total_tokens):
+    global _CURRENT_VALID_INDICES, _CURRENT_TOTAL_TOKENS
+    _CURRENT_VALID_INDICES = indices
+    _CURRENT_TOTAL_TOKENS = total_tokens
+
+
+def clear_current_valid_indices():
+    global _CURRENT_VALID_INDICES, _CURRENT_TOTAL_TOKENS
+    _CURRENT_VALID_INDICES = None
+    _CURRENT_TOTAL_TOKENS = 0
+
+
 def swiglu(gate, up):
     return SwiGLU.apply(gate, up)
 
 
 def patch_qwen2_mlp():
     """Send Qwen2MLP.forward through the fused kernel. A class patch works before or after Soup
-    builds the model: Python looks the method up on every call."""
+    builds the model: Python looks the method up on every call.
+    Also skips pad tokens when _CURRENT_VALID_INDICES is set during training.
+    """
     from transformers.models.qwen2 import modeling_qwen2
 
-    original = modeling_qwen2.Qwen2MLP.forward
+    original = getattr(modeling_qwen2.Qwen2MLP.forward, "_orig", modeling_qwen2.Qwen2MLP.forward)
 
     def forward(self, x):
         act = getattr(getattr(self, "config", None), "hidden_act", "silu")
-        if act != "silu" or not getattr(x, "is_cuda", False):
+        is_cuda = getattr(x, "is_cuda", False)
+        if act != "silu" or not is_cuda:
             return original(self, x)
+
+        global _CURRENT_VALID_INDICES, _CURRENT_TOTAL_TOKENS
+        if (
+            _CURRENT_VALID_INDICES is not None
+            and (
+                (getattr(x, "ndim", 0) == 3 and x.shape[0] * x.shape[1] == _CURRENT_TOTAL_TOKENS)
+                or (getattr(x, "ndim", 0) == 2 and x.shape[0] == _CURRENT_TOTAL_TOKENS)
+            )
+        ):
+            orig_shape = x.shape
+            D = x.shape[-1]
+            x_flat = x.view(-1, D) if x.is_contiguous() else x.reshape(-1, D)
+            indices = _CURRENT_VALID_INDICES if _CURRENT_VALID_INDICES.device == x.device else _CURRENT_VALID_INDICES.to(x.device)
+            x_valid = x_flat.index_select(0, indices)
+            out_valid = self.down_proj(swiglu(self.gate_proj(x_valid), self.up_proj(x_valid)))
+            out_flat = out_valid.new_zeros((_CURRENT_TOTAL_TOKENS, D))
+            out_flat.index_copy_(0, indices, out_valid)
+            return out_flat.view(orig_shape)
+
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
+    forward._orig = original
     modeling_qwen2.Qwen2MLP.forward = forward
+

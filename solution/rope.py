@@ -1,6 +1,7 @@
 """
 Fused Rotary Position Embedding (RoPE) forward & backward in Triton.
 Replaces HuggingFace apply_rotary_pos_emb in Qwen2.
+Fuses Q and K into a single kernel launch to halve launch overhead.
 """
 import torch
 import triton
@@ -8,14 +9,17 @@ import triton.language as tl
 
 
 # =====================================================================
-# 1. FORWARD KERNEL (3D Hardware Grid (S, H, B))
+# 1. FORWARD KERNEL (3D Hardware Grid (S, H_total, B))
 # =====================================================================
 @triton.jit
 def _rope_fwd_kernel(
-    x_ptr, cos_ptr, sin_ptr, out_ptr,
-    stride_x_b, stride_x_h, stride_x_s, stride_x_d,
-    stride_c_b, stride_c_h, stride_c_s, stride_c_d,
-    stride_o_b, stride_o_h, stride_o_s, stride_o_d,
+    q_ptr, k_ptr, cos_ptr, sin_ptr, out_q_ptr, out_k_ptr,
+    stride_q_b, stride_q_h, stride_q_s, stride_q_d,
+    stride_k_b, stride_k_h, stride_k_s, stride_k_d,
+    stride_c_b, stride_c_s, stride_c_d,
+    stride_oq_b, stride_oq_h, stride_oq_s, stride_oq_d,
+    stride_ok_b, stride_ok_h, stride_ok_s, stride_ok_d,
+    H_q: tl.constexpr,
     HALF: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -23,17 +27,10 @@ def _rope_fwd_kernel(
     h = tl.program_id(1).to(tl.int64)
     b = tl.program_id(2).to(tl.int64)
 
-    # Base pointers for this token in head
-    base_x = b * stride_x_b + h * stride_x_h + s * stride_x_s
-    base_c = b * stride_c_b + h * stride_c_h + s * stride_c_s
-    base_o = b * stride_o_b + h * stride_o_h + s * stride_o_s
+    base_c = b * stride_c_b + s * stride_c_s
 
     cols = tl.arange(0, BLOCK_D)
     mask = cols < HALF
-
-    # Load first half and second half of x
-    x1 = tl.load(x_ptr + base_x + cols * stride_x_d, mask=mask, other=0.0).to(tl.float32)
-    x2 = tl.load(x_ptr + base_x + (cols + HALF) * stride_x_d, mask=mask, other=0.0).to(tl.float32)
 
     # Load cos and sin for both halves
     c1 = tl.load(cos_ptr + base_c + cols * stride_c_d, mask=mask, other=0.0).to(tl.float32)
@@ -41,25 +38,39 @@ def _rope_fwd_kernel(
     s1 = tl.load(sin_ptr + base_c + cols * stride_c_d, mask=mask, other=0.0).to(tl.float32)
     s2 = tl.load(sin_ptr + base_c + (cols + HALF) * stride_c_d, mask=mask, other=0.0).to(tl.float32)
 
-    # Rotary transformation:
-    # y1 = x1 * cos1 - x2 * sin1
-    # y2 = x2 * cos2 + x1 * sin2
-    y1 = x1 * c1 - x2 * s1
-    y2 = x2 * c2 + x1 * s2
-
-    tl.store(out_ptr + base_o + cols * stride_o_d, y1.to(out_ptr.dtype.element_ty), mask=mask)
-    tl.store(out_ptr + base_o + (cols + HALF) * stride_o_d, y2.to(out_ptr.dtype.element_ty), mask=mask)
+    if h < H_q:
+        base_x = b * stride_q_b + h * stride_q_h + s * stride_q_s
+        base_o = b * stride_oq_b + h * stride_oq_h + s * stride_oq_s
+        x1 = tl.load(q_ptr + base_x + cols * stride_q_d, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(q_ptr + base_x + (cols + HALF) * stride_q_d, mask=mask, other=0.0).to(tl.float32)
+        y1 = x1 * c1 - x2 * s1
+        y2 = x2 * c2 + x1 * s2
+        tl.store(out_q_ptr + base_o + cols * stride_oq_d, y1.to(out_q_ptr.dtype.element_ty), mask=mask)
+        tl.store(out_q_ptr + base_o + (cols + HALF) * stride_oq_d, y2.to(out_q_ptr.dtype.element_ty), mask=mask)
+    else:
+        h_k = h - H_q
+        base_x = b * stride_k_b + h_k * stride_k_h + s * stride_k_s
+        base_o = b * stride_ok_b + h_k * stride_ok_h + s * stride_ok_s
+        x1 = tl.load(k_ptr + base_x + cols * stride_k_d, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(k_ptr + base_x + (cols + HALF) * stride_k_d, mask=mask, other=0.0).to(tl.float32)
+        y1 = x1 * c1 - x2 * s1
+        y2 = x2 * c2 + x1 * s2
+        tl.store(out_k_ptr + base_o + cols * stride_ok_d, y1.to(out_k_ptr.dtype.element_ty), mask=mask)
+        tl.store(out_k_ptr + base_o + (cols + HALF) * stride_ok_d, y2.to(out_k_ptr.dtype.element_ty), mask=mask)
 
 
 # =====================================================================
-# 2. BACKWARD KERNEL (3D Hardware Grid (S, H, B))
+# 2. BACKWARD KERNEL (3D Hardware Grid (S, H_total, B))
 # =====================================================================
 @triton.jit
 def _rope_bwd_kernel(
-    grad_ptr, cos_ptr, sin_ptr, dx_ptr,
-    stride_g_b, stride_g_h, stride_g_s, stride_g_d,
-    stride_c_b, stride_c_h, stride_c_s, stride_c_d,
-    stride_dx_b, stride_dx_h, stride_dx_s, stride_dx_d,
+    gq_ptr, gk_ptr, cos_ptr, sin_ptr, dq_ptr, dk_ptr,
+    stride_gq_b, stride_gq_h, stride_gq_s, stride_gq_d,
+    stride_gk_b, stride_gk_h, stride_gk_s, stride_gk_d,
+    stride_c_b, stride_c_s, stride_c_d,
+    stride_dq_b, stride_dq_h, stride_dq_s, stride_dq_d,
+    stride_dk_b, stride_dk_h, stride_dk_s, stride_dk_d,
+    H_q: tl.constexpr,
     HALF: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -67,29 +78,35 @@ def _rope_bwd_kernel(
     h = tl.program_id(1).to(tl.int64)
     b = tl.program_id(2).to(tl.int64)
 
-    base_g = b * stride_g_b + h * stride_g_h + s * stride_g_s
-    base_c = b * stride_c_b + h * stride_c_h + s * stride_c_s
-    base_dx = b * stride_dx_b + h * stride_dx_h + s * stride_dx_s
+    base_c = b * stride_c_b + s * stride_c_s
 
     cols = tl.arange(0, BLOCK_D)
     mask = cols < HALF
-
-    g1 = tl.load(grad_ptr + base_g + cols * stride_g_d, mask=mask, other=0.0).to(tl.float32)
-    g2 = tl.load(grad_ptr + base_g + (cols + HALF) * stride_g_d, mask=mask, other=0.0).to(tl.float32)
 
     c1 = tl.load(cos_ptr + base_c + cols * stride_c_d, mask=mask, other=0.0).to(tl.float32)
     c2 = tl.load(cos_ptr + base_c + (cols + HALF) * stride_c_d, mask=mask, other=0.0).to(tl.float32)
     s1 = tl.load(sin_ptr + base_c + cols * stride_c_d, mask=mask, other=0.0).to(tl.float32)
     s2 = tl.load(sin_ptr + base_c + (cols + HALF) * stride_c_d, mask=mask, other=0.0).to(tl.float32)
 
-    # Transposed Jacobian:
-    # dx1 = g1 * cos1 + g2 * sin2
-    # dx2 = g2 * cos2 - g1 * sin1
-    dx1 = g1 * c1 + g2 * s2
-    dx2 = g2 * c2 - g1 * s1
-
-    tl.store(dx_ptr + base_dx + cols * stride_dx_d, dx1.to(dx_ptr.dtype.element_ty), mask=mask)
-    tl.store(dx_ptr + base_dx + (cols + HALF) * stride_dx_d, dx2.to(dx_ptr.dtype.element_ty), mask=mask)
+    if h < H_q:
+        base_g = b * stride_gq_b + h * stride_gq_h + s * stride_gq_s
+        base_d = b * stride_dq_b + h * stride_dq_h + s * stride_dq_s
+        g1 = tl.load(gq_ptr + base_g + cols * stride_gq_d, mask=mask, other=0.0).to(tl.float32)
+        g2 = tl.load(gq_ptr + base_g + (cols + HALF) * stride_gq_d, mask=mask, other=0.0).to(tl.float32)
+        dx1 = g1 * c1 + g2 * s2
+        dx2 = g2 * c2 - g1 * s1
+        tl.store(dq_ptr + base_d + cols * stride_dq_d, dx1.to(dq_ptr.dtype.element_ty), mask=mask)
+        tl.store(dq_ptr + base_d + (cols + HALF) * stride_dq_d, dx2.to(dq_ptr.dtype.element_ty), mask=mask)
+    else:
+        h_k = h - H_q
+        base_g = b * stride_gk_b + h_k * stride_gk_h + s * stride_gk_s
+        base_d = b * stride_dk_b + h_k * stride_dk_h + s * stride_dk_s
+        g1 = tl.load(gk_ptr + base_g + cols * stride_gk_d, mask=mask, other=0.0).to(tl.float32)
+        g2 = tl.load(gk_ptr + base_g + (cols + HALF) * stride_gk_d, mask=mask, other=0.0).to(tl.float32)
+        dx1 = g1 * c1 + g2 * s2
+        dx2 = g2 * c2 - g1 * s1
+        tl.store(dk_ptr + base_d + cols * stride_dk_d, dx1.to(dk_ptr.dtype.element_ty), mask=mask)
+        tl.store(dk_ptr + base_d + (cols + HALF) * stride_dk_d, dx2.to(dk_ptr.dtype.element_ty), mask=mask)
 
 
 # Удобные атрибуты для совместимости
@@ -97,51 +114,119 @@ _rope_fwd_kernel.best_config = triton.Config({'BLOCK_D': 64}, num_warps=2, num_s
 _rope_bwd_kernel.best_config = triton.Config({'BLOCK_D': 64}, num_warps=2, num_stages=2)
 
 
-def _launch_rope_fwd(x, cos, sin):
-    B, H, S, D = x.shape
+def _cos_sin_strides(cos):
+    if cos.ndim == 4:
+        stride_b = 0 if cos.shape[0] == 1 else cos.stride(0)
+        stride_s = cos.stride(2)
+        stride_d = cos.stride(3)
+    elif cos.ndim == 3:
+        stride_b = 0 if cos.shape[0] == 1 else cos.stride(0)
+        stride_s = cos.stride(1)
+        stride_d = cos.stride(2)
+    elif cos.ndim == 2:
+        stride_b = 0
+        stride_s = cos.stride(0)
+        stride_d = cos.stride(1)
+    else:
+        stride_b, stride_s, stride_d = 0, 0, 1
+    return stride_b, stride_s, stride_d
+
+
+def _launch_rope_pair_fwd(q, k, cos, sin):
+    B, H_q, S, D = q.shape
+    H_k = k.shape[1]
     HALF = D // 2
     block_d = triton.next_power_of_2(HALF)
 
-    if cos.shape != x.shape:
-        cos = cos.expand(B, H, S, D)
-        sin = sin.expand(B, H, S, D)
+    out_q = torch.empty_like(q)
+    out_k = torch.empty_like(k)
+    if B * (H_q + H_k) * S * D == 0:
+        return out_q, out_k
+
+    stride_c_b, stride_c_s, stride_c_d = _cos_sin_strides(cos)
+    grid = (S, H_q + H_k, B)
+    _rope_fwd_kernel[grid](
+        q, k, cos, sin, out_q, out_k,
+        q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+        k.stride(0), k.stride(1), k.stride(2), k.stride(3),
+        stride_c_b, stride_c_s, stride_c_d,
+        out_q.stride(0), out_q.stride(1), out_q.stride(2), out_q.stride(3),
+        out_k.stride(0), out_k.stride(1), out_k.stride(2), out_k.stride(3),
+        H_q=H_q, HALF=HALF, BLOCK_D=block_d,
+        num_warps=2, num_stages=2,
+    )
+    return out_q, out_k
+
+
+def _launch_rope_single_fwd(x, cos, sin):
+    B, H, S, D = x.shape
+    HALF = D // 2
+    block_d = triton.next_power_of_2(HALF)
 
     out = torch.empty_like(x)
     if B * H * S * D == 0:
         return out
 
+    stride_c_b, stride_c_s, stride_c_d = _cos_sin_strides(cos)
     grid = (S, H, B)
     _rope_fwd_kernel[grid](
-        x, cos, sin, out,
+        x, x, cos, sin, out, out,
         x.stride(0), x.stride(1), x.stride(2), x.stride(3),
-        cos.stride(0), cos.stride(1), cos.stride(2), cos.stride(3),
+        x.stride(0), x.stride(1), x.stride(2), x.stride(3),
+        stride_c_b, stride_c_s, stride_c_d,
         out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-        HALF=HALF, BLOCK_D=block_d,
+        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+        H_q=H, HALF=HALF, BLOCK_D=block_d,
         num_warps=2, num_stages=2,
     )
     return out
 
 
-def _launch_rope_bwd(grad_output, cos, sin):
-    B, H, S, D = grad_output.shape
+def _launch_rope_pair_bwd(gq, gk, cos, sin):
+    B, H_q, S, D = gq.shape
+    H_k = gk.shape[1]
     HALF = D // 2
     block_d = triton.next_power_of_2(HALF)
 
-    if cos.shape != grad_output.shape:
-        cos = cos.expand(B, H, S, D)
-        sin = sin.expand(B, H, S, D)
+    dq = torch.empty_like(gq)
+    dk = torch.empty_like(gk)
+    if B * (H_q + H_k) * S * D == 0:
+        return dq, dk
 
-    dx = torch.empty_like(grad_output)
+    stride_c_b, stride_c_s, stride_c_d = _cos_sin_strides(cos)
+    grid = (S, H_q + H_k, B)
+    _rope_bwd_kernel[grid](
+        gq, gk, cos, sin, dq, dk,
+        gq.stride(0), gq.stride(1), gq.stride(2), gq.stride(3),
+        gk.stride(0), gk.stride(1), gk.stride(2), gk.stride(3),
+        stride_c_b, stride_c_s, stride_c_d,
+        dq.stride(0), dq.stride(1), dq.stride(2), dq.stride(3),
+        dk.stride(0), dk.stride(1), dk.stride(2), dk.stride(3),
+        H_q=H_q, HALF=HALF, BLOCK_D=block_d,
+        num_warps=2, num_stages=2,
+    )
+    return dq, dk
+
+
+def _launch_rope_single_bwd(gx, cos, sin):
+    B, H, S, D = gx.shape
+    HALF = D // 2
+    block_d = triton.next_power_of_2(HALF)
+
+    dx = torch.empty_like(gx)
     if B * H * S * D == 0:
         return dx
 
+    stride_c_b, stride_c_s, stride_c_d = _cos_sin_strides(cos)
     grid = (S, H, B)
     _rope_bwd_kernel[grid](
-        grad_output, cos, sin, dx,
-        grad_output.stride(0), grad_output.stride(1), grad_output.stride(2), grad_output.stride(3),
-        cos.stride(0), cos.stride(1), cos.stride(2), cos.stride(3),
+        gx, gx, cos, sin, dx, dx,
+        gx.stride(0), gx.stride(1), gx.stride(2), gx.stride(3),
+        gx.stride(0), gx.stride(1), gx.stride(2), gx.stride(3),
+        stride_c_b, stride_c_s, stride_c_d,
         dx.stride(0), dx.stride(1), dx.stride(2), dx.stride(3),
-        HALF=HALF, BLOCK_D=block_d,
+        dx.stride(0), dx.stride(1), dx.stride(2), dx.stride(3),
+        H_q=H, HALF=HALF, BLOCK_D=block_d,
         num_warps=2, num_stages=2,
     )
     return dx
@@ -241,9 +326,17 @@ class FastRoPEFn(torch.autograd.Function):
                 return _cpu_rope_forward(q, cos, sin)
 
         if is_pair:
-            return _launch_rope_fwd(q, cos, sin), _launch_rope_fwd(k, cos, sin)
+            if (
+                q.shape[0] == k.shape[0]
+                and q.shape[2] == k.shape[2]
+                and q.shape[3] == k.shape[3]
+                and q.dtype == k.dtype
+            ):
+                return _launch_rope_pair_fwd(q, k, cos, sin)
+            else:
+                return _launch_rope_single_fwd(q, cos, sin), _launch_rope_single_fwd(k, cos, sin)
         else:
-            return _launch_rope_fwd(q, cos, sin)
+            return _launch_rope_single_fwd(q, cos, sin)
 
     @staticmethod
     def backward(ctx, *grad_outputs):
@@ -259,8 +352,17 @@ class FastRoPEFn(torch.autograd.Function):
                 dk = _cpu_rope_backward(grad_k, cos, sin) if need_k else None
                 return dq, dk, None, None
 
-            dq = _launch_rope_bwd(grad_q, cos, sin) if need_q else None
-            dk = _launch_rope_bwd(grad_k, cos, sin) if need_k else None
+            if (
+                need_q and need_k
+                and grad_q.shape[0] == grad_k.shape[0]
+                and grad_q.shape[2] == grad_k.shape[2]
+                and grad_q.shape[3] == grad_k.shape[3]
+                and grad_q.dtype == grad_k.dtype
+            ):
+                dq, dk = _launch_rope_pair_bwd(grad_q, grad_k, cos, sin)
+            else:
+                dq = _launch_rope_single_bwd(grad_q, cos, sin) if need_q else None
+                dk = _launch_rope_single_bwd(grad_k, cos, sin) if need_k else None
             return dq, dk, None, None
         else:
             grad_x = grad_outputs[0]
@@ -270,7 +372,7 @@ class FastRoPEFn(torch.autograd.Function):
                 dx = _cpu_rope_backward(grad_x, cos, sin) if need_x else None
                 return dx, None, None
 
-            dx = _launch_rope_bwd(grad_x, cos, sin) if need_x else None
+            dx = _launch_rope_single_bwd(grad_x, cos, sin) if need_x else None
             return dx, None, None
 
 

@@ -206,19 +206,21 @@ class FastRMSNormFn(torch.autograd.Function):
         dx = torch.empty_like(x2)
         compute_dw = ctx.needs_input_grad[1]  # w заморожен -> False, dw не считаем
 
-        dev_idx = (
-            x2.device.index
-            if x2.device.index is not None
-            else (torch.cuda.current_device() if torch.cuda.is_available() else 0)
-        )
-        grid_size = min(M, _sm_count(dev_idx) * ROWS_PER_SM)
-        rows_per_prog = triton.cdiv(M, grid_size)
-        grid_size = triton.cdiv(M, rows_per_prog)
-        dwp = (
-            torch.empty((grid_size, D), dtype=torch.float32, device=x2.device)
-            if compute_dw
-            else torch.empty((1, D), dtype=torch.float32, device=x2.device)
-        )
+        if not compute_dw:
+            grid_size = M
+            rows_per_prog = 1
+            dwp = x2  # COMPUTE_DW is False so DWP is never read or written
+        else:
+            dev_idx = (
+                x2.device.index
+                if x2.device.index is not None
+                else (torch.cuda.current_device() if torch.cuda.is_available() else 0)
+            )
+            grid_size = min(M, _sm_count(dev_idx) * ROWS_PER_SM)
+            rows_per_prog = triton.cdiv(M, grid_size)
+            grid_size = triton.cdiv(M, rows_per_prog)
+            dwp = torch.empty((grid_size, D), dtype=torch.float32, device=x2.device)
+
         block_bwd = max(BLOCK_BWD, triton.next_power_of_2(D))
         _rmsnorm_bwd_kernel[(grid_size,)](
             dy2,

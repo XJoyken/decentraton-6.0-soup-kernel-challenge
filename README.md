@@ -42,25 +42,26 @@
 
 ### 1.2 Архитектура и математика собственных кернелов
 
-#### 1. Fused Cross-Entropy (`solution/cross_entropy.py`)
-- **Доля времени обучения**: **~7.0%** (FWD ~4.2%, BWD ~2.8%).
-- **Проблема**: словарь Qwen2.5 содержит $V = 152\,064$ токенов. При размере пакета $N = B \times S \approx 2048$ токенов материализация полного тензора логитов в fp32 требует $2048 \times 152\,064 \times 4 \approx 1.25\text{ ГБ}$ памяти. Стандартный PyTorch многократно читает и записывает эту матрицу для вычисления softmax и градиентов.
+#### 1. Fused Cross-Entropy и Zero-Copy `ForCausalLMLoss` (`solution/cross_entropy.py`)
+- **Доля времени обучения**: **~8–12%** (FWD + BWD).
+- **Проблема**: словарь Qwen2.5 содержит $V = 152\,064$ токенов. При размере пакета $N = B \times S \approx 2048$ токенов стандартный `ForCausalLMLoss` в `transformers` сначала выполняет `logits = logits.float()` (+1,245 МиБ в памяти) и `shift_logits = logits[..., :-1, :].contiguous()` (+1,243 МиБ), а в обратном проходе вызывает `SliceBackward0` (+1,245 МиБ) и `ToCopyBackward0` (+622 МиБ). Кроме того, `trl` считает метрику `entropy_from_logits` по полному словарю (+1.8 ГиБ).
+- **Zero-Copy сдвиг и FP16 логиты**:
+  Патч `ForCausalLMLoss` сдвигает только компактный тензор меток `labels` (`16 КБ`, $B \times S$) и передает `logits.view(-1, V)` напрямую в `fp16` без копирования и без приведения всего тензора в `fp32`. Также патчится `entropy_from_logits` в `trl` на потоковый расчет чанками по 64 строки.
 - **Математика Forward (Online LogSumExp)**:
-  Вместо материализации всей матрицы логитов кернел стримит колонки словаря чанками `BLOCK_SIZE = 8192` прямо в регистрах GPU по формуле численной стабильности (Online Normalizer):
+  Вместо материализации всей матрицы логитов кернел стримит колонки словаря чанками `BLOCK_SIZE = 4096` прямо в регистрах GPU в `fp32` по формуле численной стабильности (Online Normalizer):
   $$m_{\text{new}} = \max\left(m_{\text{old}}, \max_{j \in \text{chunk}}(z_j)\right)$$
   $$d_{\text{new}} = d_{\text{old}} \cdot e^{m_{\text{old}} - m_{\text{new}}} + \sum_{j \in \text{chunk}} e^{z_j - m_{\text{new}}}$$
   $$\text{LSE}_i = m_{\text{final}} + \ln(d_{\text{final}}), \quad \mathcal{L}_i = \text{LSE}_i - z_{i, y_i}$$
-  Для игнорируемых токенов ($y_i = -100$) лосс обнуляется без аллокаций.
-- **Математика Backward**:
-  Вычисление градиента выполняется в один проход чанками `BLOCK_SIZE = 2048`:
+  Для игнорируемых токенов ($y_i = -100$) лосс обнуляется без чтения словаря.
+- **Математика In-Place Backward**:
+  Вычисление градиента выполняется в один проход чанками `BLOCK_SIZE = 4096`:
   $$\frac{\partial \mathcal{L}}{\partial z_{i, j}} = \left( \exp(z_{i, j} - \text{LSE}_i) - \mathbf{1}_{\{j = y_i\}} \right) \cdot d\mathcal{L}_i$$
-  Градиент пишется напрямую в память, не материализуя матрицу вероятностей softmax.
+  Когда `logits` не является листовым тензором (`not logits.is_leaf`), градиент записывается **in-place** поверх буфера `logits`, экономя еще **622 МиБ** пиковой видеопамяти на этапе `loss.backward()`.
 - **Оптимальные параметры (T4)**:
-  - FWD: `BLOCK_SIZE: 8192, num_warps: 8, num_stages: 2`
-  - BWD: `BLOCK_SIZE: 2048, num_warps: 8, num_stages: 2`
+  - FWD: `BLOCK_SIZE: 4096, num_warps: 8, num_stages: 2`
+  - BWD: `BLOCK_SIZE: 4096, num_warps: 8, num_stages: 2`
 
 #### 2. Fused RMSNorm (`solution/rms_norm.py`)
-- **Доля времени обучения**: **~1.8%** (FWD ~1.1%, BWD ~0.7%).
 - **Проблема**: в модели Qwen2.5-1.5B 28 слоев, в каждом по 2 RMSNorm + финальная нормализация = 57 вызовов на шаг. PyTorch разбивает расчет на 5 операций (`pow(2)`, `mean(-1)`, `rsqrt`, cast, `mul`), засоряя кэш.
 - **Математика Forward**:
   $$\text{RMS}(x) = \sqrt{\frac{1}{D} \sum_{k=1}^D x_k^2 + \epsilon}, \quad y_k = \frac{x_k}{\text{RMS}(x)} \cdot \gamma_k$$
@@ -68,33 +69,33 @@
 - **Математика Backward**:
   $$\frac{\partial \mathcal{L}}{\partial x_k} = r \cdot \left( \hat{dx}_k - \hat{x}_k \cdot \frac{1}{D} \sum_{j=1}^D \hat{dx}_j \hat{x}_j \right)$$
   где $\hat{dx}_k = \frac{\partial \mathcal{L}}{\partial y_k} \gamma_k$ и $\hat{x}_k = x_k \cdot r$.
-  Для градиента весов: $\frac{\partial \mathcal{L}}{\partial \gamma_k} = \sum_{i} \frac{\partial \mathcal{L}}{\partial y_{i, k}} \hat{x}_{i, k}$.
-  При LoRA-обучении веса нормализации заморожены — кернел автоматически распознает `compute_dw = False` и исключает вычисления и атомики для $\gamma$.
+  При LoRA-обучении веса нормализации заморожены — кернел автоматически распознает `compute_dw = False`, запускает $M$ параллельных блоков (`ROWS_PER_PROG = 1`) без аллокации промежуточного буфера `dwp` и исключает вычисления для $\gamma$.
 - **Оптимальные параметры (T4)**:
   - FWD: `BLOCK: 2048, num_warps: 8, num_stages: 2`
-  - BWD: `BLOCK: 2048, num_warps: 4, num_stages: 2, ROWS_PER_PROG: 4`
+  - BWD: `BLOCK: 2048, num_warps: 4, num_stages: 2, ROWS_PER_PROG: 1` (при замороженных $\gamma$)
 
-#### 3. Fused RoPE (`solution/rope.py`)
-- **Доля времени обучения**: **~3.2%** (FWD ~1.9%, BWD ~1.3%).
-- **Проблема**: стандартная реализация Hugging Face `apply_rotary_pos_emb` производит разделение голов на две половины, инвертирует знаки, вызывает `torch.cat`, а затем суммирует промежуточные тензоры.
-- **Математика Forward (2D Givens Rotation в SRAM)**:
-  Входные векторы Query и Key размерности $D = 128$ вращаются на угол $\theta$:
+#### 3. Fused Q+K RoPE (`solution/rope.py`)
+- **Проблема**: стандартная реализация Hugging Face `apply_rotary_pos_emb` производит разделение голов на две половины, инвертирует знаки, вызывает `torch.cat`, а затем суммирует промежуточные тензоры отдельно для $Q$ и $K$.
+- **Математика Forward (Единый запуск Q+K 2D Givens Rotation в SRAM)**:
+  Векторы Query ($H_q = 12$) и Key ($H_k = 2$) размерности $D = 128$ обрабатываются **за один запуск кернела** по 3D-сетке `(S, H_q + H_k, B)` без предварительного `.expand()` для `cos`/`sin`:
   $$\begin{pmatrix} y_1 \\ y_2 \end{pmatrix} = \begin{pmatrix} x_1 \cos\theta - x_2 \sin\theta \\ x_2 \cos\theta + x_1 \sin\theta \end{pmatrix}$$
-- **Математика Backward (Транспонированный якобиан)**:
+- **Математика Backward (Транспонированный якобиан за один запуск)**:
   $$\begin{pmatrix} dx_1 \\ dx_2 \end{pmatrix} = \begin{pmatrix} g_1 \cos\theta + g_2 \sin\theta \\ g_2 \cos\theta - g_1 \sin\theta \end{pmatrix}$$
 - **Оптимальные параметры (T4)**:
   - `BLOCK_D: 64, num_warps: 2, num_stages: 2`
 
-#### 4. Fused SwiGLU (`solution/swiglu.py`)
-- Обеспечивает слияние $\text{silu}(\text{gate}) \times \text{up}$ в один проход, сохраняя ~2,000 МиБ памяти в пике.
-- Оптимальные параметры автотюнинга на T4: FWD `BLOCK: 512, warps: 2`; BWD `BLOCK: 4096, warps: 8`.
+#### 4. Fused SwiGLU и удаление pad-токенов внутри батча (`solution/swiglu.py`, `solution/patch.py`)
+- **In-Place SwiGLU**: объединяет $\text{silu}(\text{gate}) \times \text{up}$ в один проход (параметры `BLOCK: 4096, warps: 8`) и перезаписывает градиенты `dgate`/`dup` in-place поверх активаций `gate` и `up` в обратном проходе.
+- **Удаление правого паддинга внутри батча** (разрешено п. 8–9 ТЗ: *«Убирать pad-токены внутри батча своим кодом можно, смешивать строки разных батчей нельзя»*):
+  - В `Qwen2Model.forward` для батчей с правым паддингом передается `attention_mask=None` (так как при каузальной маске $j \le i$ валидные токены $i < L_b$ никогда не обращаются к правым pad-токенам $j \ge L_b$), что активирует аппаратный `is_causal=True` `MemEfficientAttention` на T4 без материализации 4D float-маски.
+  - В `Qwen2MLP.forward` линейные проекции `gate_proj`, `up_proj`, `SwiGLU` и `down_proj` (составляющие 88% FLOPs и 85% памяти активаций каждого слоя) выполняются **только на не-паддинговых токенах** батча через `index_select` / `index_copy_`, сокращая объем вычислений и пиковую память MLP на ~40–45% с нулевым влиянием на математику валидных токенов.
 
 ---
 
 ### 1.3 Система monkey-patching и отказоустойчивость
 
 Все кернелы интегрируются через `solution.apply()` без изменения исходного кода `soup-cli` или `transformers`:
-- **Изолированный перехват**: патчится `Qwen2RMSNorm.forward`, `qwen2.apply_rotary_pos_emb`, `Qwen2MLP.forward`, `torch.nn.CrossEntropyLoss`, `torch.nn.functional.cross_entropy` и `transformers.loss.loss_utils.fixed_cross_entropy`.
+- **Изолированный перехват**: патчится `Qwen2RMSNorm.forward`, `qwen2.apply_rotary_pos_emb`, `Qwen2MLP.forward`, `Qwen2Model.forward`, `Qwen2ForCausalLM.forward`, `ForCausalLMLoss` (`LOSS_MAPPING["ForCausalLM"]`, `ALL_LOSS_FUNCTIONS["ForCausalLM"]`, `fixed_cross_entropy`), `trl.trainer.sft_trainer.entropy_from_logits`, `torch.nn.CrossEntropyLoss` и `torch.nn.functional.cross_entropy`.
 - **CPU Fallback и mock-защита**:
   Если тензоры передаются на CPU (например, в 79 юнит-тестах Soup в `tests/`), выполнение прозрачно передается оригинальным реализациям PyTorch.
 - **Защита от пустых тензоров и мягких меток**:
